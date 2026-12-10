@@ -1,0 +1,17 @@
+[package]
+name = "kira-umi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "MIT"
+description = "Exact molecular identifier grouping and counting"
+repository = "https://github.com/ARyaskov/kira-umi"
+categories = ["science::bioinformatics::sequence-analysis", "command-line-utilities"]
+keywords = ["umi", "bioinformatics", "sequencing"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
