@@ -1,0 +1,29 @@
+[package]
+name = "kira-umi-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+kira-umi = { path = ".." }
+
+[[bin]]
+name = "read_structure"
+path = "fuzz_targets/read_structure.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "neighbors"
+path = "fuzz_targets/neighbors.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

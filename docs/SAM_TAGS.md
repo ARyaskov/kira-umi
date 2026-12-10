@@ -1,0 +1,40 @@
+# SAM tags and genomic coordinates
+
+| Tag | Use |
+| --- | --- |
+| RX, QX | Uncorrected extracted UMI and its Phred+33 qualities in uBAM |
+| CR, CY | Raw observed cellular barcode and its qualities in uBAM |
+| CB | Corrected cell ID used for cell-aware clustering or counting |
+| BC, QT | Sample barcode and its qualities in uBAM |
+| OX | Optional destination for `copy-umi`; RX is the default |
+| RG | Resolves sample (SM) and library (LB). Missing LB falls back to RG |
+| GX | Default externally resolved feature tag for alignment counting |
+| MI | Native molecular family identifier |
+
+Named output files are staged beside the destination and replaced after a
+successful write. Streaming stdout can already contain data when an error
+occurs. Separate paired FASTQ output files are staged individually.
+
+Genomic identity includes sample/library, optional cell, and one or two
+stranded, unclipped five-prime endpoints. Coordinates are one-based and
+can be negative after unclipping. Forward reads subtract leading hard
+and soft clips. Reverse reads add trailing clips to the inclusive
+reference-consuming end. Paired inputs preserve R1 and R2 endpoint
+order. Mates are matched by RG and query name and must agree on UMI,
+the applicable cell tag, and reciprocal mapping metadata when eligible
+for grouping.
+
+Primary unmapped, failed-QC, or below-threshold alignments and templates
+are ineligible, retain duplicate flags, and have no native MI. Alternate
+alignments follow the corresponding processed template when one is
+available. Grouping replaces earlier MI annotations. In-memory family
+IDs are sequential within the output. External family IDs derive from
+the earliest original ordinal of the winning template and stay stable
+when the partition count changes. Use group membership to compare these
+execution modes. A representative is selected among templates carrying
+the representative UMI by highest summed base quality and then earliest
+original ordinal. Existing valid sequence and alignment tags remain
+applicable because grouping and deduplication leave sequences and CIGARs
+intact.
+
+See the [SAM optional tag specification](https://samtools.github.io/hts-specs/SAMtags.pdf).

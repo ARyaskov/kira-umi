@@ -1,0 +1,31 @@
+name: Compatibility
+
+on:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  umi-tools:
+    runs-on: ubuntu-24.04
+    env:
+      PYTHONHASHSEED: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - run: cargo build --locked
+      - run: python3 -m venv "$RUNNER_TEMP/umi-tools-reference"
+      - run: '"$RUNNER_TEMP/umi-tools-reference/bin/python" -m pip install umi_tools==1.1.6 pysam==0.24.1'
+      - run: '"$RUNNER_TEMP/umi-tools-reference/bin/python" scripts/differential_umi_tools.py target/debug/kira-umi'
+      - name: Compare fixed-length UMI strategies with fgbio
+        run: |
+          jar="$RUNNER_TEMP/fgbio-4.1.1.jar"
+          curl --fail --silent --show-error --location \
+            https://github.com/fulcrumgenomics/fgbio/releases/download/4.1.1/fgbio-4.1.1.jar --output "$jar"
+          printf '%s  %s\n' cf569dd9f32dcdd4a38f2af7e2763eb16dcd1d5467e9414caeed027893b4ab36 "$jar" | sha256sum --check
+          "$RUNNER_TEMP/umi-tools-reference/bin/python" scripts/differential_fgbio.py target/debug/kira-umi "$jar"
