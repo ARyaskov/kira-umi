@@ -2,6 +2,7 @@ use std::{hint::black_box, time::Instant};
 
 use kira_umi::{
     Hardware, PackedUmi,
+    consensus::{ConsensusOptions, SimplexConsensus, duplex},
     grouping::{GroupingMethod, GroupingOptions, UmiCount, group},
     neighbors::NeighborIndex,
 };
@@ -19,6 +20,13 @@ fn main() {
         (65_536, 1_024, 2),
     ] {
         run(hardware, size, query_count, radius);
+    }
+    println!(
+        "mode\tfamilies\tdepth_per_strand\tread_length\tinput_reads\tseconds\tconsensus_reads_per_second\tconsensus_bases_per_second"
+    );
+    for (depth, families) in [(8, 1000), (64, 500), (1024, 40)] {
+        consensus_benchmark(depth, families, false);
+        consensus_benchmark(depth, families, true);
     }
 }
 
@@ -97,5 +105,46 @@ fn run(hardware: Hardware, size: usize, query_count: usize, radius: u8) {
         "{LENGTH}\t{size}\t{queries}\t{radius}\t{:?}\t{build_ms:.3}\t{query_ms:.3}\t{verified_ms:.3}\t{group_ms:.3}\t{}\t{hits}",
         index.strategy(),
         families.len()
+    );
+}
+
+fn consensus_benchmark(depth: usize, families: usize, use_duplex: bool) {
+    const LENGTH: usize = 150;
+    let bases = std::array::from_fn::<_, LENGTH, _>(|i| b"ACGT"[i % 4]);
+    let qualities = [30; LENGTH];
+    let mut first = SimplexConsensus::new(ConsensusOptions::default()).unwrap();
+    let mut second = SimplexConsensus::new(ConsensusOptions::default()).unwrap();
+    let start = Instant::now();
+    for _ in 0..families {
+        first.clear();
+        second.clear();
+        for _ in 0..depth {
+            first
+                .observe(black_box(&bases), black_box(&qualities))
+                .unwrap();
+            if use_duplex {
+                second
+                    .observe(black_box(&bases), black_box(&qualities))
+                    .unwrap();
+            }
+        }
+        let forward = first.call().unwrap();
+        let result = if use_duplex {
+            duplex(&forward, &second.call().unwrap()).unwrap()
+        } else {
+            forward
+        };
+        assert_eq!(result.bases, bases);
+        assert_eq!(result.qualities, [60; LENGTH]);
+        black_box(result);
+    }
+    let seconds = start.elapsed().as_secs_f64();
+    let consensus_reads = families as f64 / seconds;
+    let strands = if use_duplex { 2 } else { 1 };
+    let mode = if use_duplex { "duplex" } else { "simplex" };
+    println!(
+        "{mode}\t{families}\t{depth}\t{LENGTH}\t{}\t{seconds:.6}\t{consensus_reads:.0}\t{:.0}",
+        families * depth * strands,
+        consensus_reads * LENGTH as f64
     );
 }

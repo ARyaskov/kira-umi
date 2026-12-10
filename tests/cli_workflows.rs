@@ -358,3 +358,50 @@ fn consensus_filter_applies_called_fraction_and_quality_thresholds() {
     ));
     assert_eq!(filtered, "@pass\nAC\n+\nII\n");
 }
+
+#[test]
+fn cram_round_trip_preserves_family_and_alignment_information() {
+    let temp = tempfile::tempdir().unwrap();
+    let fasta = temp.path().join("reference.fa");
+    let fai = temp.path().join("reference.fa.fai");
+    let cram = temp.path().join("grouped.cram");
+    let sam = temp.path().join("dedup.sam");
+    fs::write(&fasta, format!(">chr1\n{}\n", "A".repeat(100))).unwrap();
+    fs::write(&fai, "chr1\t100\t6\t100\t101\n").unwrap();
+    let input = concat!(
+        "@SQ\tSN:chr1\tLN:100\n",
+        "better\t0\tchr1\t10\t60\t4M\t*\t0\t0\tAAAA\tIIII\tRX:Z:AAA\n",
+        "worse\t0\tchr1\t10\t60\t4M\t*\t0\t0\tAAAA\t!!!!\tRX:Z:AAA\n",
+    );
+    successful(call(
+        &[
+            "group",
+            "--reference",
+            path(&fasta),
+            "--stdout",
+            path(&cram),
+        ],
+        input,
+    ));
+    successful(call(
+        &[
+            "dedup",
+            "--reference",
+            path(&fasta),
+            "--stdin",
+            path(&cram),
+            "--stdout",
+            path(&sam),
+        ],
+        "",
+    ));
+    let result = fs::read_to_string(sam).unwrap();
+    let rows = result
+        .lines()
+        .filter(|line| !line.starts_with('@'))
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].starts_with("better\t0\tchr1\t10\t60\t4M\t*\t0\t0\tAAAA\tIIII"));
+    assert!(rows[0].contains("\tRX:Z:AAA"));
+    assert!(!family_id(rows[0]).is_empty());
+}

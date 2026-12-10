@@ -212,3 +212,57 @@ fn disk_percentile_propagates_filters_without_dropping_unrelated_records() {
     assert!(selected[1].starts_with("AAC-0\t0\t"));
     assert!(selected[2].starts_with("unmapped\t4\t"));
 }
+
+#[test]
+fn parallel_workers_preserve_family_assignments_and_record_order() {
+    use std::{
+        fs,
+        io::Write,
+        process::{Command, Stdio},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut sam = String::from("@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\n");
+    for locus in 1..=40 {
+        for (index, umi) in ["AAA", "AAA", "AAC", "CCC"].iter().enumerate() {
+            use std::fmt::Write as _;
+            writeln!(
+                sam,
+                "r{locus}.{index}\t0\tchr1\t{locus}\t60\t1M\t*\t0\t0\tA\tI\tRX:Z:{umi}"
+            )
+            .unwrap();
+        }
+    }
+    let run = |threads: &str, partitioned| {
+        let path = temp
+            .path()
+            .join(format!("threads-{threads}-{partitioned}.sam"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kira-umi"));
+        command
+            .args(["group", "--threads", threads, "--stdout"])
+            .arg(&path);
+        if partitioned {
+            command.args(["--partitions", "4"]);
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(sam.as_bytes())
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        fs::read(path).unwrap()
+    };
+    assert_eq!(run("1", false), run("4", false));
+    assert_eq!(run("1", true), run("4", true));
+}

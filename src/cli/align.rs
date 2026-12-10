@@ -22,6 +22,8 @@ use noodles_sam::{
 
 use super::{Result, io::Destination, tables::GroupingArgs};
 
+use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
+
 mod external;
 
 #[derive(Args)]
@@ -54,6 +56,9 @@ pub struct Align {
     /// Parent directory for temporary files used by disk partitioning.
     #[arg(long, requires = "partitions")]
     temp_dir: Option<PathBuf>,
+    /// Number of workers for independent molecular contexts.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=128))]
+    threads: u16,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -111,6 +116,15 @@ impl Align {
         } else {
             BamReader::open_with_reference(&self.stdin, reference).map_err(io::Error::other)?
         };
+        let pool = if self.threads > 1 {
+            Some(
+                ThreadPoolBuilder::new()
+                    .num_threads(usize::from(self.threads))
+                    .build()?,
+            )
+        } else {
+            None
+        };
         let mut header = reader.header().clone();
         add_program(&mut header, options, self.partitions)?;
         if let Some(partitions) = self.partitions {
@@ -128,6 +142,7 @@ impl Align {
                     hardware,
                     grouping: options,
                 },
+                pool.as_ref(),
             )?;
             write_output(self.stdout, header, reference, |writer| {
                 processed.write_to(writer, operation)
@@ -150,30 +165,26 @@ impl Align {
             let groups = collect_groups(&header, &records, policy)?;
             let mut decisions = vec![Decision::Unchanged; records.len()];
             let mut family_offset = 0;
-            for (context, templates) in groups {
-                for template in &templates {
-                    for ordinal in template.ordinals() {
-                        decisions[ordinal] = Decision::Filtered;
+            visit_groups(
+                pool.as_ref(),
+                hardware,
+                options,
+                groups,
+                |batch| {
+                    for (ordinal, decision) in batch.records {
+                        decisions[ordinal] = match decision {
+                            Decision::Family { id, winner } => Decision::Family {
+                                id: family_offset + id,
+                                winner,
+                            },
+                            other => other,
+                        };
                     }
-                }
-                let families = assign_group(
-                    hardware,
-                    options,
-                    &context,
-                    templates,
-                    |number, best, template| {
-                        let id = family_offset + number;
-                        for ordinal in template.ordinals() {
-                            decisions[ordinal] = Decision::Family {
-                                id,
-                                winner: template.records == best,
-                            };
-                        }
-                        Ok(())
-                    },
-                )?;
-                family_offset += families;
-            }
+                    family_offset += batch.families;
+                    Ok(())
+                },
+                |number, _| number,
+            )?;
             propagate_alternates(&records, &mut decisions)?;
             write_output(self.stdout, header, reference, |writer| {
                 for (record, decision) in records.iter_mut().zip(decisions) {
@@ -272,6 +283,73 @@ fn collect_groups(
         groups.entry(key).or_default().push(template);
     }
     Ok(groups)
+}
+
+struct GroupDecisions {
+    families: u64,
+    records: Vec<(usize, Decision)>,
+}
+
+fn visit_groups(
+    pool: Option<&ThreadPool>,
+    hardware: Hardware,
+    options: GroupingOptions,
+    groups: BTreeMap<Context, Vec<Template>>,
+    mut write: impl FnMut(GroupDecisions) -> Result<()>,
+    family_id: impl Fn(u64, [usize; 2]) -> u64 + Sync,
+) -> Result<()> {
+    let compute = |(context, members): (Context, Vec<Template>)| -> Result<GroupDecisions> {
+        let mut decisions = Vec::new();
+        if options.method == GroupingMethod::Percentile {
+            decisions.extend(
+                members
+                    .iter()
+                    .flat_map(Template::ordinals)
+                    .map(|ordinal| (ordinal, Decision::Filtered)),
+            );
+        }
+        let families = assign_group(
+            hardware,
+            options,
+            &context,
+            members,
+            |number, representative, template| {
+                let decision = Decision::Family {
+                    id: family_id(number, representative),
+                    winner: representative == template.records,
+                };
+                decisions.extend(template.ordinals().map(|ordinal| (ordinal, decision)));
+                Ok(())
+            },
+        )?;
+        Ok(GroupDecisions {
+            families,
+            records: decisions,
+        })
+    };
+    let Some(pool) = pool else {
+        for group in groups {
+            write(compute(group)?)?;
+        }
+        return Ok(());
+    };
+    // Complete a bounded batch before starting more groups. Ordered application
+    // makes output independent of worker scheduling and keeps error order stable.
+    let mut pending = groups.into_iter();
+    loop {
+        let batch: Vec<_> = pending
+            .by_ref()
+            .take(pool.current_num_threads() * 4)
+            .collect();
+        if batch.is_empty() {
+            break;
+        }
+        let ready: Vec<_> = pool.install(|| batch.into_par_iter().map(&compute).collect());
+        for group in ready {
+            write(group?)?;
+        }
+    }
+    Ok(())
 }
 
 fn assign_group(

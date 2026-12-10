@@ -17,7 +17,7 @@ use std::{
 use super::{
     AlignmentPolicy, BamReader, BamWriter, Context, Decision, FivePrimeEnd, GroupingOptions,
     Hardware, Namespace, Operation, OutputFormat, PackedUmi, Record, Result, Template,
-    assign_group, collect_groups, is_alternate, propagate_alternates, read_key, write_record,
+    collect_groups, is_alternate, propagate_alternates, read_key, visit_groups, write_record,
 };
 
 pub(super) struct Options {
@@ -37,6 +37,7 @@ pub(super) fn process(
     reader: &mut BamReader,
     directory: &tempfile::TempDir,
     options: Options,
+    pool: Option<&rayon::ThreadPool>,
 ) -> Result<Processed> {
     let root = directory.path();
     let mut names = (0..options.partitions)
@@ -119,31 +120,20 @@ pub(super) fn process(
         .open(root.join("decisions.bin"))?;
     decisions.set_len(decision_offset(count)?)?;
     for part in contexts.iter().filter(|part| part.count > 0) {
-        for (context, members) in part.load()? {
-            if options.grouping.method == kira_umi::grouping::GroupingMethod::Percentile {
-                for ordinal in members.iter().flat_map(Template::ordinals) {
-                    store_decision(&mut decisions, ordinal, Decision::Filtered)?;
+        visit_groups(
+            pool,
+            options.hardware,
+            options.grouping,
+            part.load()?,
+            |batch| {
+                for (ordinal, decision) in batch.records {
+                    store_decision(&mut decisions, ordinal, decision)?;
                 }
-            }
-            assign_group(
-                options.hardware,
-                options.grouping,
-                &context,
-                members,
-                |_, best, template| {
-                    // Output labels are independent of how the input is partitioned.
-                    let id = best[0].min(best[1]) as u64 + 1;
-                    let decision = Decision::Family {
-                        id,
-                        winner: best == template.records,
-                    };
-                    for ordinal in template.ordinals() {
-                        store_decision(&mut decisions, ordinal, decision)?;
-                    }
-                    Ok(())
-                },
-            )?;
-        }
+                Ok(())
+            },
+            // Output labels are independent of how the input is partitioned.
+            |_, representative| representative[0].min(representative[1]) as u64 + 1,
+        )?;
     }
 
     for name in names.iter().filter(|part| part.has_alternates) {

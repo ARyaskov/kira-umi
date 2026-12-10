@@ -59,37 +59,42 @@ def main():
     parser.add_argument("native")
     parser.add_argument("umi_tools")
     parser.add_argument("--loci", type=int, default=5000)
+    parser.add_argument("--workers", nargs="+", type=int, default=[1, 4])
     args = parser.parse_args()
-    if args.loci < 1:
-        parser.error("--loci must be positive")
+    if args.loci < 1 or any(not 1 <= workers <= 128 for workers in args.workers):
+        parser.error("use positive loci and 1 to 128 workers")
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory)
         input_bam = path / "fixture.bam"
-        native = path / "native.bam"
         reference = path / "reference.bam"
         make_input(input_bam, args.loci)
         # UMI-tools attempts indexed iteration for coordinate-sorted BAM.
         pysam.index(os.fspath(input_bam))
-        native_result = timed(
-            [args.native, "group", "--stdin", input_bam, "--stdout", native,
-             "--max-records", str(args.loci * 60), "--method", "directional"],
-            path / "native.time",
-        )
+        native_results = []
+        for workers in args.workers:
+            native = path / f"native-{workers}.bam"
+            result = timed(
+                [args.native, "group", "--stdin", input_bam, "--stdout", native,
+                 "--max-records", str(args.loci * 60), "--method", "directional",
+                 "--threads", str(workers)],
+                path / f"native-{workers}.time",
+            )
+            native_results.append((workers, result, native))
         reference_result = timed(
             [args.umi_tools, "group", "--stdin", input_bam, "--stdout", reference,
              "--log", path / "reference.log", "--output-bam", "--extract-umi-method", "tag",
              "--umi-tag", "RX", "--method", "directional"],
             path / "reference.time",
         )
-        native_partition = expected_partition(native, "MI")
         reference_partition = expected_partition(reference, "UG")
-        assert native_partition == reference_partition
-        assert len(native_partition) == args.loci * 2
-        assert sum(native_partition.values()) == args.loci * 60
-        print(f"reads={args.loci * 60} families={len(native_partition)} input_bytes={input_bam.stat().st_size}")
-        print("program\tseconds\tpeak_rss_kib\toutput_bytes")
-        print(f"kira-umi\t{native_result}\t{native.stat().st_size}")
-        print(f"UMI-tools\t{reference_result}\t{reference.stat().st_size}")
+        assert len(reference_partition) == args.loci * 2
+        assert sum(reference_partition.values()) == args.loci * 60
+        print(f"reads={args.loci * 60} families={len(reference_partition)} input_bytes={input_bam.stat().st_size}")
+        print("program\tworkers\tseconds\tpeak_rss_kib\toutput_bytes")
+        for workers, result, native in native_results:
+            assert expected_partition(native, "MI") == reference_partition
+            print(f"kira-umi\t{workers}\t{result}\t{native.stat().st_size}")
+        print(f"UMI-tools\t1\t{reference_result}\t{reference.stat().st_size}")
 
 
 if __name__ == "__main__":

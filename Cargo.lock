@@ -423,6 +423,7 @@ dependencies = [
  "kira-bam",
  "kira-fastq",
  "noodles-sam",
+ "rayon",
  "regex",
  "tempfile",
 ]
