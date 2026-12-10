@@ -200,3 +200,25 @@ fn families(counts: &[(&str, u64)], method: GroupingMethod) -> Vec<Vec<String>> 
     })
     .collect()
 }
+
+#[test]
+fn fgbio_adjacency_uses_floor_half_plus_one_and_edit_uses_lexical_lead() {
+    let counts = [("AAA", 4), ("AAC", 3), ("ACC", 2)];
+    assert_eq!(
+        families(&counts, GroupingMethod::Directional),
+        [vec!["AAA"], vec!["AAC", "ACC"]]
+    );
+    assert_eq!(
+        families(&counts, GroupingMethod::FgbioAdjacency),
+        [vec!["AAA", "AAC", "ACC"]]
+    );
+    let counts = [("AAA", 1), ("AAC", 3), ("ACC", 4)];
+    assert_eq!(
+        families(&counts, GroupingMethod::FgbioEdit),
+        [vec!["AAA", "ACC", "AAC"]]
+    );
+    assert_eq!(
+        families(&counts, GroupingMethod::Cluster),
+        [vec!["ACC", "AAC", "AAA"]]
+    );
+}

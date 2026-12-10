@@ -1,0 +1,150 @@
+//! Genomic grouping primitives over the record type used by `kira-bam`.
+
+use kira_bam::io::Record;
+use noodles_sam::{
+    Header,
+    alignment::{
+        record::{cigar::op::Kind, data::field::Tag},
+        record_buf::data::field::Value,
+    },
+    header::record::value::map::read_group::tag,
+};
+use std::{error::Error, fmt};
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct FivePrimeEnd {
+    pub reference: usize,
+    /// One-based genomic coordinates; unclipping can produce zero or negatives.
+    pub position: i64,
+    pub reverse: bool,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Namespace {
+    pub sample: Vec<u8>,
+    pub library: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub enum AlignmentError {
+    MissingCoordinate,
+    InvalidCigar,
+    CoordinateOverflow,
+    MissingTag(Tag),
+    InvalidTag(Tag),
+    UnknownReadGroup(Vec<u8>),
+}
+
+impl fmt::Display for AlignmentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingCoordinate => {
+                f.write_str("mapped read requires a reference and positive alignment position")
+            }
+            Self::InvalidCigar => f.write_str(
+                "mapped read requires a reference-consuming CIGAR with terminal clipping only",
+            ),
+            Self::CoordinateOverflow => f.write_str("alignment coordinate exceeds i64"),
+            Self::MissingTag(tag) => write!(f, "missing SAM tag {tag:?}"),
+            Self::InvalidTag(tag) => write!(f, "expected a nonempty SAM string tag {tag:?}"),
+            Self::UnknownReadGroup(rg) => {
+                write!(f, "unknown read-group ID {:?}", String::from_utf8_lossy(rg))
+            }
+        }
+    }
+}
+
+impl Error for AlignmentError {}
+
+pub fn five_prime(record: &Record) -> Result<FivePrimeEnd, AlignmentError> {
+    let reference = record
+        .reference_sequence_id()
+        .ok_or(AlignmentError::MissingCoordinate)?;
+    let start = record
+        .alignment_start()
+        .ok_or(AlignmentError::MissingCoordinate)?;
+    let start =
+        i64::try_from(usize::from(start)).map_err(|_| AlignmentError::CoordinateOverflow)?;
+    let cigar = record.cigar().as_ref();
+    let is_clip = |kind| matches!(kind, Kind::SoftClip | Kind::HardClip);
+    let leading = cigar.iter().take_while(|op| is_clip(op.kind())).count();
+    let trailing = cigar
+        .iter()
+        .rev()
+        .take_while(|op| is_clip(op.kind()))
+        .count();
+    if leading + trailing >= cigar.len() || cigar.iter().any(|op| op.is_empty()) {
+        return Err(AlignmentError::InvalidCigar);
+    }
+    let middle = &cigar[leading..cigar.len() - trailing];
+    if middle.iter().any(|op| is_clip(op.kind())) {
+        return Err(AlignmentError::InvalidCigar);
+    }
+    let sum = |operations: &[noodles_sam::alignment::record::cigar::Op],
+               filter: fn(Kind) -> bool| {
+        operations
+            .iter()
+            .filter(|op| filter(op.kind()))
+            .try_fold(0i64, |sum, op| {
+                let length =
+                    i64::try_from(op.len()).map_err(|_| AlignmentError::CoordinateOverflow)?;
+                sum.checked_add(length)
+                    .ok_or(AlignmentError::CoordinateOverflow)
+            })
+    };
+    let span = sum(middle, |kind| kind.consumes_reference())?;
+    if span == 0 {
+        return Err(AlignmentError::InvalidCigar);
+    }
+    let reverse = record.flags().is_reverse_complemented();
+    let position = if reverse {
+        let clip = sum(&cigar[cigar.len() - trailing..], |_| true)?;
+        start
+            .checked_add(span - 1)
+            .and_then(|end| end.checked_add(clip))
+    } else {
+        let clip = sum(&cigar[..leading], |_| true)?;
+        start.checked_sub(clip)
+    }
+    .ok_or(AlignmentError::CoordinateOverflow)?;
+    Ok(FivePrimeEnd {
+        reference,
+        position,
+        reverse,
+    })
+}
+
+pub fn string_tag(record: &Record, tag: Tag) -> Result<Option<&[u8]>, AlignmentError> {
+    match record.data().get(&tag) {
+        Some(Value::String(value)) if !value.is_empty() => Ok(Some(value)),
+        Some(_) => Err(AlignmentError::InvalidTag(tag)),
+        None => Ok(None),
+    }
+}
+
+pub fn required_tag(record: &Record, tag: Tag) -> Result<&[u8], AlignmentError> {
+    string_tag(record, tag)?.ok_or(AlignmentError::MissingTag(tag))
+}
+
+/// Use the header SM and LB fields where provided. An unspecified library
+/// falls back to the read-group ID so independent groups are kept apart.
+pub fn namespace(header: &Header, read_group: Option<&[u8]>) -> Result<Namespace, AlignmentError> {
+    let Some(id) = read_group else {
+        return Ok(Namespace {
+            sample: Vec::new(),
+            library: Vec::new(),
+        });
+    };
+    let group = header
+        .read_groups()
+        .get(id)
+        .ok_or_else(|| AlignmentError::UnknownReadGroup(id.to_vec()))?;
+    let fields = group.other_fields();
+    let sample = fields
+        .get(&tag::SAMPLE)
+        .map_or(Vec::new(), |value| value.to_vec());
+    let library = fields
+        .get(&tag::LIBRARY)
+        .map_or_else(|| id.to_vec(), |value| value.to_vec());
+    Ok(Namespace { sample, library })
+}

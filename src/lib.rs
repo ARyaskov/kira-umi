@@ -1,6 +1,10 @@
 //! Exact molecular identifier processing. Create a [`Hardware`] token before
 //! using the runtime-dispatched neighborhood kernels.
 
+pub mod alignment;
+pub mod barcode;
+pub mod consensus;
+pub mod counting;
 pub mod grouping;
 mod hardware;
 pub mod neighbors;

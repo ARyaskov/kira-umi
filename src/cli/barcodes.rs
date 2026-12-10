@@ -1,0 +1,677 @@
+use std::{
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+use clap::{Args, ValueEnum};
+use kira_bam::{
+    BamWriter,
+    io::{PgInfo, Record, append_pg},
+    types::OutputFormat,
+};
+use kira_fastq::{
+    FastqReader, FastqRecord, FastqWriter, InterleavedFastqReader, PairedFastqReader,
+    writer::PathWriter,
+};
+use kira_umi::{
+    Hardware, PackedUmi,
+    barcode::{
+        BarcodeDiscovery, BarcodeError, BarcodeWhitelist, Correction, ExtractedRead, ReadStructure,
+    },
+};
+
+use noodles_sam::{
+    Header,
+    alignment::{
+        record::{Flags, data::field::Tag},
+        record_buf::data::field::Value,
+    },
+    header::record::value::{
+        Map,
+        map::{ReadGroup, read_group::tag as rg_tag},
+    },
+};
+
+use super::{
+    Result,
+    io::{Destination, distinct_outputs, input, read_line},
+};
+
+#[derive(Args)]
+struct Structure {
+    #[arg(long, conflicts_with = "read_structure")]
+    bc_pattern: Option<String>,
+    #[arg(long)]
+    read_structure: Option<ReadStructure>,
+    #[arg(long)]
+    three_prime: bool,
+    /// Interpret barcode patterns as N/C/X strings or regular expressions.
+    #[arg(long, value_enum, default_value = "string")]
+    extract_method: ExtractMethod,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ExtractMethod {
+    String,
+    Regex,
+}
+
+impl ExtractMethod {
+    fn parse(self, pattern: &str, three_prime: bool) -> Result<ReadStructure> {
+        Ok(match (self, three_prime) {
+            (Self::String, _) => ReadStructure::pattern(pattern, three_prime)?,
+            (Self::Regex, false) => ReadStructure::regex(pattern)?,
+            (Self::Regex, true) => return Err("--three-prime is supported only with string patterns; use a regex suffix match such as .* followed by captures anchored with $".into()),
+        })
+    }
+}
+
+impl Structure {
+    fn parse(self) -> Result<Option<ReadStructure>> {
+        if let Some(pattern) = self.bc_pattern {
+            Ok(Some(self.extract_method.parse(&pattern, self.three_prime)?))
+        } else {
+            Ok(self.read_structure)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, ValueEnum)]
+enum ExtractFormat {
+    Fastq,
+    Ubam,
+}
+
+#[derive(Args)]
+pub struct Extract {
+    #[arg(long, default_value = "-")]
+    stdin: PathBuf,
+    #[arg(long, default_value = "-")]
+    stdout: PathBuf,
+    #[command(flatten)]
+    structure: Structure,
+    #[arg(long, value_enum, default_value = "fastq")]
+    format: ExtractFormat,
+    /// SAM read-group ID for uBAM output.
+    #[arg(long)]
+    read_group: Option<String>,
+    #[arg(long, requires = "read_group")]
+    sample_name: Option<String>,
+    #[arg(long, requires = "read_group")]
+    library_name: Option<String>,
+    #[arg(long, conflicts_with = "interleaved")]
+    read2_in: Option<PathBuf>,
+    #[arg(long, requires = "read2_in")]
+    read2_out: Option<PathBuf>,
+    #[arg(long)]
+    interleaved: bool,
+    #[arg(long, conflicts_with = "read_structure2")]
+    bc_pattern2: Option<String>,
+    #[arg(long)]
+    read_structure2: Option<ReadStructure>,
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=93))]
+    min_umi_quality: u8,
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=93))]
+    min_cell_quality: u8,
+}
+
+impl Extract {
+    pub fn run(self) -> Result<()> {
+        let bam_header = match self.format {
+            ExtractFormat::Fastq if self.read2_in.is_some() && self.read2_out.is_none() => {
+                return Err("--read2-in requires --read2-out for FASTQ output".into());
+            }
+            ExtractFormat::Fastq if self.read_group.is_some() => {
+                return Err("--read-group requires --format ubam".into());
+            }
+            ExtractFormat::Fastq => None,
+            ExtractFormat::Ubam if self.read2_out.is_some() => {
+                return Err("--format ubam writes both mates to --stdout; omit --read2-out".into());
+            }
+            ExtractFormat::Ubam => Some(bam_header(
+                self.read_group.as_deref(),
+                self.sample_name.as_deref(),
+                self.library_name.as_deref(),
+            )?),
+        };
+        let prime = self.structure.three_prime;
+        if prime && self.structure.bc_pattern.is_none() && self.bc_pattern2.is_none() {
+            return Err("--three-prime requires --bc-pattern or --bc-pattern2".into());
+        }
+        let method = self.structure.extract_method;
+        let first = self.structure.parse()?;
+        let second = match self.bc_pattern2 {
+            Some(pattern) => Some(method.parse(&pattern, prime)?),
+            None => self.read_structure2,
+        };
+        if first.is_none() && second.is_none() {
+            return Err("specify --bc-pattern or --read-structure for at least one read".into());
+        }
+        if second.is_some() && self.read2_in.is_none() && !self.interleaved {
+            return Err("a read-two pattern requires paired or interleaved input".into());
+        }
+        if let Some(path) = &self.read2_out {
+            distinct_outputs(&self.stdout, path)?;
+        }
+        if self.read2_in.as_deref() == Some(Path::new("-")) && self.stdin == Path::new("-") {
+            return Err("use --interleaved for a single paired input stream".into());
+        }
+        let mut source = match self.read2_in {
+            Some(ref path) => Reads::Split(Box::new(
+                PairedFastqReader::new(reader(&self.stdin)?, reader(path)?).with_id_check(true),
+            )),
+            None if self.interleaved => Reads::Interleaved(
+                InterleavedFastqReader::new(reader(&self.stdin)?).with_id_check(true),
+            ),
+            None => Reads::Single(reader(&self.stdin)?),
+        };
+        let mut output1 = Output::open(self.stdout, bam_header, self.read_group)?;
+        let mut output2 = self
+            .read2_out
+            .map(|path| Output::open(path, None, None))
+            .transpose()?;
+        let mut extraction = Extraction::default();
+        let mut low_quality = 0u64;
+        let mut unmatched = 0u64;
+        while let Some((one, two)) = source.next()? {
+            match extraction.prepare(
+                one,
+                two,
+                first.as_ref(),
+                second.as_ref(),
+                self.min_umi_quality,
+                self.min_cell_quality,
+            )? {
+                Selection::Keep => {}
+                Selection::LowQuality => {
+                    low_quality += 1;
+                    continue;
+                }
+                Selection::Unmatched => {
+                    unmatched += 1;
+                    continue;
+                }
+            }
+            output1.write(
+                &mut extraction,
+                one,
+                first.as_ref().map(|_| false),
+                two.map(|_| false),
+            )?;
+            if let Some(two) = two {
+                output2.as_mut().unwrap_or(&mut output1).write(
+                    &mut extraction,
+                    two,
+                    second.as_ref().map(|_| true),
+                    Some(true),
+                )?;
+            }
+        }
+        let first_dest = output1.finish()?;
+        let second_dest = output2.map(Output::finish).transpose()?;
+        first_dest.commit()?;
+        if let Some(destination) = second_dest {
+            destination.commit()?;
+        }
+        if low_quality > 0 {
+            eprintln!(
+                "kira-umi: discarded {low_quality} reads or read pairs below barcode quality thresholds"
+            );
+        }
+        report_unmatched(unmatched);
+        Ok(())
+    }
+}
+
+pub(super) fn reader(path: &Path) -> Result<FastqReader> {
+    Ok(if path == Path::new("-") {
+        FastqReader::from_reader_auto(io::BufReader::new(io::stdin()))?
+    } else {
+        FastqReader::from_path_auto(path)?
+    })
+}
+
+enum Reads {
+    Single(FastqReader),
+    Split(Box<PairedFastqReader>),
+    Interleaved(InterleavedFastqReader),
+}
+
+impl Reads {
+    fn next(&mut self) -> Result<Option<(FastqRecord<'_>, Option<FastqRecord<'_>>)>> {
+        Ok(match self {
+            Self::Single(reader) => reader.next()?.map(|record| (record, None)),
+            Self::Split(reader) => reader.next()?.map(|(one, two)| (one, Some(two))),
+            Self::Interleaved(reader) => reader.next()?.map(|(one, two)| (one, Some(two))),
+        })
+    }
+}
+
+enum ExtractOutput {
+    File(Box<PathWriter>),
+    Stream(FastqWriter<Box<dyn Write + Send>>),
+    Ubam(Box<UnmappedWriter>),
+}
+
+struct Output {
+    writer: ExtractOutput,
+    destination: Destination,
+}
+
+impl Output {
+    fn open(path: PathBuf, header: Option<Header>, read_group: Option<String>) -> Result<Self> {
+        let destination = Destination::new(path, header.is_none())?;
+        let writer = if let Some(header) = header {
+            let mut writer =
+                BamWriter::from_writer(destination.writer()?, header, OutputFormat::Bam)
+                    .map_err(io::Error::other)?;
+            writer.write_header().map_err(io::Error::other)?;
+            ExtractOutput::Ubam(Box::new(UnmappedWriter {
+                writer,
+                read_group,
+                record: Record::default(),
+            }))
+        } else if let Some(path) = destination.temporary() {
+            ExtractOutput::File(Box::new(FastqWriter::from_path(path)?))
+        } else {
+            ExtractOutput::Stream(FastqWriter::from_writer(destination.writer()?))
+        };
+        Ok(Self {
+            writer,
+            destination,
+        })
+    }
+
+    fn write(
+        &mut self,
+        extraction: &mut Extraction,
+        original: FastqRecord<'_>,
+        trimmed: Option<bool>,
+        second_mate: Option<bool>,
+    ) -> Result<()> {
+        match &mut self.writer {
+            ExtractOutput::File(output) => {
+                output.write_record(&extraction.record(original, trimmed))?
+            }
+            ExtractOutput::Stream(output) => {
+                output.write_record(&extraction.record(original, trimmed))?
+            }
+            ExtractOutput::Ubam(output) => {
+                output.write(extraction, original, trimmed, second_mate)?
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Destination> {
+        match self.writer {
+            ExtractOutput::File(output) => output.finish()?,
+            ExtractOutput::Stream(mut output) => output.flush()?,
+            ExtractOutput::Ubam(output) => output.writer.finish().map_err(io::Error::other)?,
+        }
+        Ok(self.destination)
+    }
+}
+
+struct UnmappedWriter {
+    writer: BamWriter,
+    record: Record,
+    read_group: Option<String>,
+}
+
+impl UnmappedWriter {
+    fn write(
+        &mut self,
+        extraction: &Extraction,
+        original: FastqRecord<'_>,
+        trimmed: Option<bool>,
+        second_mate: Option<bool>,
+    ) -> Result<()> {
+        let id = match second_mate {
+            Some(_) => kira_fastq::canonical_read_id(original.id()),
+            None => original.id(),
+        };
+        if id.is_empty()
+            || id.len() > 254
+            || id == b"*"
+            || !id
+                .iter()
+                .all(|&byte| matches!(byte, b'!'..=b'?' | b'A'..=b'~'))
+        {
+            return Err("FASTQ read name cannot be represented as a SAM QNAME".into());
+        }
+        *self.record.name_mut() = Some(id.into());
+
+        let mut flags = Flags::UNMAPPED;
+        if let Some(second) = second_mate {
+            flags |= Flags::SEGMENTED | Flags::MATE_UNMAPPED;
+            flags |= if second {
+                Flags::LAST_SEGMENT
+            } else {
+                Flags::FIRST_SEGMENT
+            };
+        }
+        *self.record.flags_mut() = flags;
+        let (bases, qualities) = extraction.template(original, trimmed);
+        if bases.is_empty()
+            || !bases
+                .iter()
+                .all(|base| b"ACMGRSVTWYHKDBN".contains(&base.to_ascii_uppercase()))
+        {
+            return Err("uBAM output requires a nonempty IUPAC DNA template".into());
+        }
+        if bases.len() != qualities.len() || !qualities.iter().all(|byte| (33..=126).contains(byte))
+        {
+            return Err(BarcodeError::InvalidQuality.into());
+        }
+        self.record.sequence_mut().as_mut().clear();
+        self.record
+            .sequence_mut()
+            .extend(bases.iter().map(u8::to_ascii_uppercase));
+        self.record.quality_scores_mut().as_mut().clear();
+        self.record
+            .quality_scores_mut()
+            .extend(qualities.iter().map(|byte| byte - 33));
+
+        let data = self.record.data_mut();
+        data.clear();
+        if let Some(group) = &self.read_group {
+            data.insert(Tag::READ_GROUP, Value::String(group.as_bytes().into()));
+        }
+        for (base_tag, quality_tag, bases, qualities) in [
+            (
+                Tag::UMI_SEQUENCE,
+                Tag::UMI_QUALITY_SCORES,
+                &extraction.umi,
+                [
+                    &extraction.first.umi_quality,
+                    &extraction.second.umi_quality,
+                ],
+            ),
+            (
+                Tag::CELL_BARCODE_SEQUENCE,
+                Tag::CELL_BARCODE_QUALITY_SCORES,
+                &extraction.cell,
+                [
+                    &extraction.first.cell_quality,
+                    &extraction.second.cell_quality,
+                ],
+            ),
+            (
+                Tag::SAMPLE_BARCODE_SEQUENCE,
+                Tag::SAMPLE_BARCODE_QUALITY_SCORES,
+                &extraction.sample,
+                [
+                    &extraction.first.sample_quality,
+                    &extraction.second.sample_quality,
+                ],
+            ),
+        ] {
+            if !bases.is_empty() {
+                let qualities = qualities.into_iter().flatten().copied().collect::<Vec<_>>();
+                data.insert(base_tag, Value::String(bases.as_slice().into()));
+                data.insert(quality_tag, Value::String(qualities.into()));
+            }
+        }
+        self.writer
+            .write_record_buf(&self.record)
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+}
+
+fn bam_header(
+    read_group: Option<&str>,
+    sample: Option<&str>,
+    library: Option<&str>,
+) -> Result<Header> {
+    let mut header = Header::builder().set_header(Default::default());
+    if let Some(id) = read_group {
+        if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(
+                "--read-group requires a nonempty printable ASCII ID without whitespace".into(),
+            );
+        }
+        let mut read_group = Map::<ReadGroup>::default();
+        for (tag, field) in [(rg_tag::SAMPLE, sample), (rg_tag::LIBRARY, library)] {
+            if let Some(value) = field {
+                if value.is_empty() || !value.bytes().all(|byte| (32..=126).contains(&byte)) {
+                    return Err(
+                        "read-group sample and library names require nonempty printable ASCII"
+                            .into(),
+                    );
+                }
+                read_group
+                    .other_fields_mut()
+                    .insert(tag, value.as_bytes().into());
+            }
+        }
+        header = header.add_read_group(id.as_bytes(), read_group);
+    }
+    let mut header = header.build();
+    let mut program = PgInfo::new("extract", true);
+    program.id_prefix = "kira-umi.extract".into();
+    program.name = "kira-umi".into();
+    program.version = env!("CARGO_PKG_VERSION").into();
+    append_pg(&mut header, &program).map_err(io::Error::other)?;
+    Ok(header)
+}
+
+enum Selection {
+    Keep,
+    LowQuality,
+    Unmatched,
+}
+
+fn report_unmatched(unmatched: u64) {
+    if unmatched > 0 {
+        eprintln!(
+            "kira-umi: discarded {unmatched} reads or read pairs with no barcode regex match"
+        );
+    }
+}
+
+#[derive(Default)]
+struct Extraction {
+    first: ExtractedRead,
+    second: ExtractedRead,
+    umi: Vec<u8>,
+    cell: Vec<u8>,
+    sample: Vec<u8>,
+    header: Vec<u8>,
+}
+
+impl Extraction {
+    fn prepare(
+        &mut self,
+        one: FastqRecord<'_>,
+        two: Option<FastqRecord<'_>>,
+        first: Option<&ReadStructure>,
+        second: Option<&ReadStructure>,
+        min_umi: u8,
+        min_cell: u8,
+    ) -> Result<Selection> {
+        for (part, read, extracted) in [
+            (first, Some(one), &mut self.first),
+            (second, two, &mut self.second),
+        ] {
+            if let (Some(structure), Some(read)) = (part, read) {
+                match structure.extract_into(read.seq(), read.qual(), extracted) {
+                    Ok(()) => {}
+                    Err(BarcodeError::RegexNoMatch) => return Ok(Selection::Unmatched),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        self.umi.clear();
+        self.cell.clear();
+        self.sample.clear();
+        for trimmed in [first.map(|_| &self.first), second.map(|_| &self.second)]
+            .into_iter()
+            .flatten()
+        {
+            if trimmed.template.is_empty() {
+                return Err("read structure leaves an empty FASTQ template".into());
+            }
+            if trimmed.umi_quality.iter().any(|q| *q < min_umi + 33)
+                || trimmed.cell_quality.iter().any(|q| *q < min_cell + 33)
+            {
+                return Ok(Selection::LowQuality);
+            }
+            self.umi.extend_from_slice(&trimmed.umi);
+            self.cell.extend_from_slice(&trimmed.cell);
+            self.sample.extend_from_slice(&trimmed.sample);
+        }
+        PackedUmi::encode(&self.umi)?;
+        for barcode in [&self.cell, &self.sample] {
+            if !barcode.is_empty() {
+                PackedUmi::encode(barcode)?;
+            }
+        }
+        Ok(Selection::Keep)
+    }
+
+    fn record<'a>(
+        &'a mut self,
+        original: FastqRecord<'a>,
+        trimmed: Option<bool>,
+    ) -> FastqRecord<'a> {
+        let id = original.id();
+        let canonical = kira_fastq::canonical_read_id(id);
+        self.header.clear();
+        self.header.extend_from_slice(canonical);
+        if !self.sample.is_empty() {
+            self.header.push(b'_');
+            self.header.extend_from_slice(&self.sample);
+        }
+        if !self.cell.is_empty() {
+            self.header.push(b'_');
+            self.header.extend_from_slice(&self.cell);
+        }
+        self.header.push(b'_');
+        self.header.extend_from_slice(&self.umi);
+        let mate_suffix = &id[canonical.len()..];
+        if mate_suffix.starts_with(b"/") {
+            self.header.extend_from_slice(mate_suffix);
+        }
+        self.header
+            .extend_from_slice(&original.header()[id.len()..]);
+        let (bases, qualities) = self.template(original, trimmed);
+        FastqRecord::new(&self.header, bases, qualities)
+    }
+
+    fn template<'a>(
+        &'a self,
+        original: FastqRecord<'a>,
+        trimmed: Option<bool>,
+    ) -> (&'a [u8], &'a [u8]) {
+        match trimmed {
+            Some(false) => (&self.first.template, &self.first.template_quality),
+            Some(true) => (&self.second.template, &self.second.template_quality),
+            None => (original.seq(), original.qual()),
+        }
+    }
+}
+
+#[derive(Args)]
+pub struct Whitelist {
+    #[arg(long, default_value = "-")]
+    stdin: PathBuf,
+    #[arg(long, default_value = "-")]
+    stdout: PathBuf,
+    #[command(flatten)]
+    structure: Structure,
+    #[arg(long, default_value_t = 1)]
+    min_reads: u64,
+    #[arg(long)]
+    expected_cells: usize,
+}
+
+impl Whitelist {
+    pub fn run(self) -> Result<()> {
+        if self.structure.three_prime && self.structure.bc_pattern.is_none() {
+            return Err("--three-prime requires --bc-pattern".into());
+        }
+        let structure = self
+            .structure
+            .parse()?
+            .ok_or("specify --bc-pattern or --read-structure")?;
+        if self.expected_cells == 0 {
+            return Err("--expected-cells must be positive".into());
+        }
+        let mut reader = reader(&self.stdin)?;
+        let mut extracted = ExtractedRead::default();
+        let mut discovery = BarcodeDiscovery::default();
+        let mut unmatched = 0u64;
+        while let Some(record) = reader.next()? {
+            match structure.extract_into(record.seq(), record.qual(), &mut extracted) {
+                Ok(()) => discovery.observe(PackedUmi::encode(&extracted.cell)?)?,
+                Err(BarcodeError::RegexNoMatch) => unmatched += 1,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        report_unmatched(unmatched);
+        Destination::with_text(self.stdout, |writer| {
+            for (barcode, reads) in discovery.ranked(self.min_reads, self.expected_cells) {
+                writeln!(writer, "{barcode}\t{reads}")?;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[derive(Args)]
+pub struct Correct {
+    /// First field of each line is an uppercase whitelist barcode.
+    #[arg(long)]
+    whitelist: PathBuf,
+    /// Lines contain a raw barcode and optionally its Phred+33 qualities.
+    #[arg(long, default_value = "-")]
+    stdin: PathBuf,
+    #[arg(long, default_value = "-")]
+    stdout: PathBuf,
+    #[arg(long, default_value_t = 1)]
+    edit_distance_threshold: u8,
+}
+
+impl Correct {
+    pub fn run(self, hardware: Hardware) -> Result<()> {
+        if self.whitelist == Path::new("-") {
+            return Err("--whitelist requires a file path".into());
+        }
+        let mut whitelist = input(&self.whitelist)?;
+        let mut line = String::new();
+        let mut barcodes = Vec::new();
+        while read_line(&mut whitelist, &mut line, 65536)? {
+            let barcode = line
+                .trim_end_matches(['\r', '\n'])
+                .split('\t')
+                .next()
+                .unwrap_or("");
+            barcodes.push(PackedUmi::encode(barcode.as_bytes())?);
+        }
+        let whitelist = BarcodeWhitelist::new(hardware, barcodes, self.edit_distance_threshold)?;
+        let mut reads = input(&self.stdin)?;
+        let mut scratch = Vec::new();
+        Destination::with_text(self.stdout, |output| {
+            writeln!(output, "raw\tcorrected\tstatus\tdistance")?;
+            while read_line(&mut reads, &mut line, 1024)? {
+                let mut columns = line.trim_end_matches(['\r', '\n']).split('\t');
+                let raw = PackedUmi::encode(columns.next().unwrap_or("").as_bytes())?;
+                let quality = columns.next().map(str::as_bytes);
+                if columns.next().is_some() {
+                    return Err("expected a raw barcode and optional quality column".into());
+                }
+                match whitelist.correct(raw, quality, &mut scratch)? {
+                    Correction::Exact(barcode) => writeln!(output, "{raw}\t{barcode}\texact\t0")?,
+                    Correction::Corrected {
+                        barcode, distance, ..
+                    } => writeln!(output, "{raw}\t{barcode}\tcorrected\t{distance}")?,
+                    Correction::Ambiguous(_) => writeln!(output, "{raw}\t\tambiguous\t")?,
+                    Correction::Unmatched(_) => writeln!(output, "{raw}\t\tunmatched\t")?,
+                }
+            }
+            Ok(())
+        })
+    }
+}

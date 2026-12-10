@@ -10,6 +10,8 @@ pub enum GroupingMethod {
     Cluster,
     Adjacency,
     Directional,
+    FgbioEdit,
+    FgbioAdjacency,
 }
 
 impl FromStr for GroupingMethod {
@@ -17,11 +19,13 @@ impl FromStr for GroupingMethod {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
-            "unique" => Ok(Self::Unique),
+            "unique" | "fgbio-identity" => Ok(Self::Unique),
             "percentile" => Ok(Self::Percentile),
             "cluster" => Ok(Self::Cluster),
             "adjacency" => Ok(Self::Adjacency),
             "directional" => Ok(Self::Directional),
+            "fgbio-edit" => Ok(Self::FgbioEdit),
+            "fgbio-adjacency" => Ok(Self::FgbioAdjacency),
             _ => Err(GroupingError::UnknownMethod(value.into())),
         }
     }
@@ -72,7 +76,7 @@ impl fmt::Display for GroupingError {
             }
             Self::UnknownMethod(name) => write!(
                 f,
-                "unknown grouping method {name:?}; use unique, percentile, cluster, adjacency, or directional"
+                "unknown grouping method {name:?}; use unique, percentile, cluster, adjacency, directional, fgbio-identity, fgbio-edit, or fgbio-adjacency"
             ),
         }
     }
@@ -172,10 +176,13 @@ pub fn group(
                 if assigned[child] {
                     continue;
                 }
-                // count(parent) >= 2 * count(child) - 1, without overflow.
-                if options.method == GroupingMethod::Directional
-                    && nodes[child].count > nodes[parent].count.div_ceil(2)
-                {
+                let max_child_count = match options.method {
+                    // count(parent) >= 2 * count(child) - 1, without overflow.
+                    GroupingMethod::Directional => nodes[parent].count.div_ceil(2),
+                    GroupingMethod::FgbioAdjacency => nodes[parent].count / 2 + 1,
+                    _ => u64::MAX,
+                };
+                if nodes[child].count > max_child_count {
                     continue;
                 }
                 assigned[child] = true;
@@ -183,6 +190,15 @@ pub fn group(
             }
         }
         component.sort_unstable();
+        if options.method == GroupingMethod::FgbioEdit {
+            let representative = component
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &offset)| nodes[offset].umi)
+                .expect("component always contains its root")
+                .0;
+            component[..=representative].rotate_right(1);
+        }
         if options.method != GroupingMethod::Adjacency || component.len() == 1 {
             families.push(family(&nodes, &component));
             continue;
