@@ -261,3 +261,74 @@ fn a_three_prime_pattern_can_be_applied_only_to_mate_two() {
     );
     assert_eq!(result.stdout, b"@read_G/1\nAC\n+\n12\n@read_G/2\nT\n+\n3\n");
 }
+
+#[test]
+fn barcode_posterior_uses_prior_mass_and_respects_threshold() {
+    let temp = tempfile::tempdir().unwrap();
+    let whitelist = temp.path().join("whitelist.tsv");
+    // P(AA | CA) = 100 / 101 when both bases have the same quality.
+    std::fs::write(&whitelist, "CC\t0\nAA\t99\n").unwrap();
+    let args = ["correct", "--whitelist", whitelist.to_str().unwrap()];
+    let reads = "CA\t55\nAA\t55\nTT\t55\n";
+    let posterior = |method, threshold| {
+        let result = call(
+            &[
+                &args[..],
+                &["--method", method, "--min-posterior", threshold],
+            ]
+            .concat(),
+            reads,
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let accepted = posterior("cellranger", "0.975");
+    let mut rows = accepted.lines();
+    assert_eq!(
+        rows.next(),
+        Some("raw\tcorrected\tstatus\tdistance\tposterior")
+    );
+    let update = rows.next().unwrap();
+    let (call_fields, p) = update.rsplit_once('\t').unwrap();
+    assert_eq!(call_fields, "CA\tAA\tcorrected\t1");
+    assert!((p.parse::<f64>().unwrap() - 100.0 / 101.0).abs() < 1e-12);
+    assert_eq!(rows.next(), Some("AA\tAA\texact\t0\t"));
+    assert_eq!(rows.next(), Some("TT\t\tunmatched\t\t"));
+    assert!(posterior("bayesian", "0.995").contains("CA\t\tambiguous\t\t0.990099009901"));
+    let legacy = call(&args, reads);
+    assert!(legacy.status.success());
+    assert_eq!(
+        String::from_utf8(legacy.stdout).unwrap().lines().nth(1),
+        Some("CA\t\tambiguous\t")
+    );
+}
+
+#[test]
+fn equal_posterior_ties_and_requires_real_qualities() {
+    let temp = tempfile::tempdir().unwrap();
+    let whitelist = temp.path().join("whitelist.tsv");
+    std::fs::write(&whitelist, "AA\nCC\n").unwrap();
+    let args = [
+        "correct",
+        "--whitelist",
+        whitelist.to_str().unwrap(),
+        "--method",
+        "bayesian",
+        "--min-posterior",
+        "0",
+    ];
+    let result = call(&args, "CA\t55\nCA\t5I\n");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let out = String::from_utf8(result.stdout).unwrap();
+    assert!(out.contains("CA\t\tambiguous\t\t0.500000000000"));
+    assert!(out.contains("CA\tAA\tcorrected\t1\t"));
+    assert!(!call(&args, "CA\n").status.success());
+}

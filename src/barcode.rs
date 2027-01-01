@@ -69,6 +69,8 @@ pub enum BarcodeError {
     UncoveredBases(usize),
     Sequence(SequenceError),
     EmptyWhitelist,
+    InvalidPrior,
+    InvalidPosterior,
     CountOverflow,
 }
 
@@ -105,6 +107,10 @@ impl fmt::Display for BarcodeError {
                 f.write_str("quality must have one Phred+33 byte (33 to 126) per base")
             }
             Self::Sequence(error) => error.fmt(f),
+            Self::InvalidPrior => {
+                f.write_str("expected unique whitelist barcodes with prior counts")
+            }
+            Self::InvalidPosterior => f.write_str("minimum posterior must be between 0 and 1"),
             Self::EmptyWhitelist => f.write_str("whitelist must contain at least one barcode"),
             Self::CountOverflow => f.write_str("barcode observation count exceeds u64"),
         }
@@ -366,6 +372,7 @@ impl FromStr for ReadStructure {
 
 pub struct BarcodeWhitelist {
     barcodes: Vec<PackedUmi>,
+    log_priors: Option<Vec<f64>>,
     index: NeighborIndex,
 }
 
@@ -381,6 +388,15 @@ pub enum Correction {
     Unmatched(PackedUmi),
 }
 
+/// A correction and the best candidate probability, conditional on the
+/// candidates within the radius. Exact matches and absent candidates have
+/// no computed posterior.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PosteriorCorrection {
+    pub correction: Correction,
+    pub posterior: Option<f64>,
+}
+
 impl BarcodeWhitelist {
     pub fn new(
         hardware: Hardware,
@@ -393,7 +409,118 @@ impl BarcodeWhitelist {
         barcodes.sort_unstable();
         barcodes.dedup();
         let index = NeighborIndex::new(hardware, &barcodes, radius)?;
-        Ok(Self { barcodes, index })
+        Ok(Self {
+            barcodes,
+            log_priors: None,
+            index,
+        })
+    }
+
+    /// Build a whitelist with frequency priors. One pseudocount per
+    /// barcode keeps an observed frequency of zero usable.
+    pub fn with_priors(
+        hardware: Hardware,
+        mut counts: Vec<(PackedUmi, u64)>,
+        radius: u8,
+    ) -> Result<Self, BarcodeError> {
+        counts.sort_unstable_by_key(|&(barcode, _)| barcode);
+        if counts.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err(BarcodeError::InvalidPrior);
+        }
+        let mut whitelist = Self::new(
+            hardware,
+            counts.iter().map(|&(barcode, _)| barcode).collect(),
+            radius,
+        )?;
+        whitelist.log_priors = Some(counts.iter().map(|&(_, n)| (n as f64 + 1.0).ln()).collect());
+        Ok(whitelist)
+    }
+
+    /// Score substitutions from Phred+33 using a symmetric substitution
+    /// model and the optional priors. Require a unique best candidate
+    /// with a posterior strictly greater than the supplied threshold.
+    pub fn correct_bayesian(
+        &self,
+        raw: PackedUmi,
+        quality: &[u8],
+        min_posterior: f64,
+        scratch: &mut Vec<usize>,
+    ) -> Result<PosteriorCorrection, BarcodeError> {
+        if !(0.0..=1.0).contains(&min_posterior) {
+            return Err(BarcodeError::InvalidPosterior);
+        }
+        if quality.len() != usize::from(raw.length())
+            || !quality.iter().all(|b| (33..=126).contains(b))
+        {
+            return Err(BarcodeError::InvalidQuality);
+        }
+        if self.barcodes.binary_search(&raw).is_ok() {
+            return Ok(PosteriorCorrection {
+                correction: Correction::Exact(raw),
+                posterior: None,
+            });
+        }
+        self.index.query(raw, scratch)?;
+        if scratch.is_empty() {
+            return Ok(PosteriorCorrection {
+                correction: Correction::Unmatched(raw),
+                posterior: None,
+            });
+        }
+
+        let mut likelihood = [(0.0, 0.0); 64];
+        for (&q, slot) in quality.iter().rev().zip(&mut likelihood) {
+            let log_error = -f64::from(q - 33) * std::f64::consts::LN_10 / 10.0;
+            *slot = ((-log_error.exp()).ln_1p(), log_error - 3.0_f64.ln());
+        }
+        let mut best = None;
+        let mut best_score = f64::NEG_INFINITY;
+        let mut relative_sum = 0.0;
+        let mut tied = false;
+        for &hit in scratch.iter() {
+            let barcode = self.barcodes[hit];
+            let diff = raw.bits() ^ barcode.bits();
+            let mut score = self.log_priors.as_ref().map_or(0.0, |priors| priors[hit]);
+            for (position, &(equal, unequal)) in likelihood[..quality.len()].iter().enumerate() {
+                score += if (diff >> (2 * position)) & 3 == 0 {
+                    equal
+                } else {
+                    unequal
+                };
+            }
+            if !score.is_finite() {
+                continue;
+            }
+            if score > best_score {
+                relative_sum = relative_sum * (best_score - score).exp() + 1.0;
+                best = Some(barcode);
+                tied = (score - best_score).abs() <= 1e-12;
+                best_score = score;
+            } else {
+                relative_sum += (score - best_score).exp();
+                tied |= (score - best_score).abs() <= 1e-12;
+            }
+        }
+        let Some(barcode) = best else {
+            return Ok(PosteriorCorrection {
+                correction: Correction::Unmatched(raw),
+                posterior: None,
+            });
+        };
+        let posterior = relative_sum.recip();
+        let correction = if tied || posterior <= min_posterior {
+            Correction::Ambiguous(raw)
+        } else {
+            Correction::Corrected {
+                raw,
+                barcode,
+                distance: raw.hamming(barcode)?,
+            }
+        };
+        Ok(PosteriorCorrection {
+            correction,
+            posterior: Some(posterior),
+        })
     }
 
     /// Choose the nearest whitelist entry. An optional Phred+33 quality string

@@ -620,6 +620,73 @@ impl Whitelist {
     }
 }
 
+#[derive(Clone, Copy, Default, ValueEnum)]
+enum CorrectionMethod {
+    #[default]
+    Distance,
+    Bayesian,
+    Cellranger,
+}
+
+impl CorrectionMethod {
+    fn probabilistic(self) -> bool {
+        !matches!(self, Self::Distance)
+    }
+
+    fn validate(self, radius: u8, min_posterior: Option<f64>) -> Result<f64> {
+        if matches!(self, Self::Cellranger) && radius != 1 {
+            return Err("cellranger correction requires a Hamming radius of one".into());
+        }
+        if !self.probabilistic() && min_posterior.is_some() {
+            return Err("--min-posterior requires bayesian or cellranger correction".into());
+        }
+        let min_posterior = min_posterior.unwrap_or(0.975);
+        if !(0.0..=1.0).contains(&min_posterior) {
+            return Err(BarcodeError::InvalidPosterior.into());
+        }
+        Ok(min_posterior)
+    }
+
+    fn load_whitelist(
+        self,
+        path: &Path,
+        hardware: Hardware,
+        radius: u8,
+    ) -> Result<BarcodeWhitelist> {
+        if path == Path::new("-") {
+            return Err("--whitelist requires a file path".into());
+        }
+        let mut whitelist = input(path)?;
+        let mut line = String::new();
+        let mut counts = Vec::new();
+        while read_line(&mut whitelist, &mut line, 65536)? {
+            let mut fields = line.trim_end_matches(['\r', '\n']).split('\t');
+            let barcode = PackedUmi::encode(fields.next().unwrap_or("").as_bytes())?;
+            let count = if self.probabilistic() {
+                let count = fields.next().map(str::parse).transpose()?;
+                if fields.next().is_some() {
+                    return Err(
+                        "expected a whitelist barcode and optional observed frequency".into(),
+                    );
+                }
+                count.unwrap_or(0)
+            } else {
+                0
+            };
+            counts.push((barcode, count));
+        }
+        Ok(if self.probabilistic() {
+            BarcodeWhitelist::with_priors(hardware, counts, radius)?
+        } else {
+            BarcodeWhitelist::new(
+                hardware,
+                counts.into_iter().map(|(barcode, _)| barcode).collect(),
+                radius,
+            )?
+        })
+    }
+}
+
 #[derive(Args)]
 pub struct Correct {
     /// First field of each line is an uppercase whitelist barcode.
@@ -632,29 +699,30 @@ pub struct Correct {
     stdout: PathBuf,
     #[arg(long, default_value_t = 1)]
     edit_distance_threshold: u8,
+    /// Select nearest-neighbor correction or posterior scoring.
+    #[arg(long, value_enum, default_value = "distance")]
+    method: CorrectionMethod,
+    #[arg(long)]
+    min_posterior: Option<f64>,
 }
 
 impl Correct {
     pub fn run(self, hardware: Hardware) -> Result<()> {
-        if self.whitelist == Path::new("-") {
-            return Err("--whitelist requires a file path".into());
-        }
-        let mut whitelist = input(&self.whitelist)?;
-        let mut line = String::new();
-        let mut barcodes = Vec::new();
-        while read_line(&mut whitelist, &mut line, 65536)? {
-            let barcode = line
-                .trim_end_matches(['\r', '\n'])
-                .split('\t')
-                .next()
-                .unwrap_or("");
-            barcodes.push(PackedUmi::encode(barcode.as_bytes())?);
-        }
-        let whitelist = BarcodeWhitelist::new(hardware, barcodes, self.edit_distance_threshold)?;
+        let min_posterior = self
+            .method
+            .validate(self.edit_distance_threshold, self.min_posterior)?;
+        let whitelist =
+            self.method
+                .load_whitelist(&self.whitelist, hardware, self.edit_distance_threshold)?;
         let mut reads = input(&self.stdin)?;
+        let mut line = String::new();
         let mut scratch = Vec::new();
         Destination::with_text(self.stdout, |output| {
-            writeln!(output, "raw\tcorrected\tstatus\tdistance")?;
+            write!(output, "raw\tcorrected\tstatus\tdistance")?;
+            if self.method.probabilistic() {
+                write!(output, "\tposterior")?;
+            }
+            writeln!(output)?;
             while read_line(&mut reads, &mut line, 1024)? {
                 let mut columns = line.trim_end_matches(['\r', '\n']).split('\t');
                 let raw = PackedUmi::encode(columns.next().unwrap_or("").as_bytes())?;
@@ -662,14 +730,32 @@ impl Correct {
                 if columns.next().is_some() {
                     return Err("expected a raw barcode and optional quality column".into());
                 }
-                match whitelist.correct(raw, quality, &mut scratch)? {
-                    Correction::Exact(barcode) => writeln!(output, "{raw}\t{barcode}\texact\t0")?,
+                let (correction, posterior) = if self.method.probabilistic() {
+                    let result = whitelist.correct_bayesian(
+                        raw,
+                        quality.ok_or("posterior correction requires Phred+33 qualities")?,
+                        min_posterior,
+                        &mut scratch,
+                    )?;
+                    (result.correction, result.posterior)
+                } else {
+                    (whitelist.correct(raw, quality, &mut scratch)?, None)
+                };
+                match correction {
+                    Correction::Exact(barcode) => write!(output, "{raw}\t{barcode}\texact\t0")?,
                     Correction::Corrected {
                         barcode, distance, ..
-                    } => writeln!(output, "{raw}\t{barcode}\tcorrected\t{distance}")?,
-                    Correction::Ambiguous(_) => writeln!(output, "{raw}\t\tambiguous\t")?,
-                    Correction::Unmatched(_) => writeln!(output, "{raw}\t\tunmatched\t")?,
+                    } => write!(output, "{raw}\t{barcode}\tcorrected\t{distance}")?,
+                    Correction::Ambiguous(_) => write!(output, "{raw}\t\tambiguous\t")?,
+                    Correction::Unmatched(_) => write!(output, "{raw}\t\tunmatched\t")?,
                 }
+                if self.method.probabilistic() {
+                    write!(output, "\t")?;
+                    if let Some(posterior) = posterior {
+                        write!(output, "{posterior:.12}")?;
+                    }
+                }
+                writeln!(output)?;
             }
             Ok(())
         })
