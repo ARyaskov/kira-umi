@@ -4,7 +4,7 @@ use std::{collections::HashMap, error::Error, fmt};
 
 use crate::{
     Hardware, PackedUmi,
-    grouping::{GroupingError, GroupingOptions, UmiCount, group},
+    grouping::{GroupingError, GroupingOptions, GroupingScratch, UmiCount},
 };
 
 /// Namespace and feature identifier of one counting context.
@@ -106,22 +106,28 @@ impl MoleculeCounter {
         hardware: Hardware,
         options: GroupingOptions,
     ) -> Result<MolecularCounts, CountError> {
-        let nodes = self
+        self.count_with_scratch(hardware, options, &mut GroupingScratch::default())
+    }
+
+    /// Count without materializing families or releasing traversal buffers.
+    pub fn count_with_scratch(
+        &self,
+        hardware: Hardware,
+        options: GroupingOptions,
+        scratch: &mut GroupingScratch,
+    ) -> Result<MolecularCounts, CountError> {
+        let counts = self
             .support
             .iter()
-            .map(|(&umi, &count)| UmiCount { umi, count })
-            .collect::<Vec<_>>();
-        let families = group(hardware, &nodes, options).map_err(CountError::Grouping)?;
-        // Families are disjoint, so support summed here cannot exceed observed_reads.
-        let retained_reads = families
-            .iter()
-            .flat_map(|family| &family.members)
-            .map(|node| node.count)
-            .sum();
+            .map(|(&umi, &count)| UmiCount { umi, count });
+        let summary = scratch
+            .count_aggregated(hardware, counts, options)
+            .map_err(CountError::Grouping)?;
         Ok(MolecularCounts {
             observed_reads: self.observed_reads,
-            retained_reads,
-            molecules: u64::try_from(families.len()).map_err(|_| CountError::Overflow)?,
+            retained_reads: u64::try_from(summary.retained_reads)
+                .map_err(|_| CountError::Overflow)?,
+            molecules: u64::try_from(summary.families).map_err(|_| CountError::Overflow)?,
         })
     }
 

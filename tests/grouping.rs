@@ -222,3 +222,102 @@ fn fgbio_adjacency_uses_floor_half_plus_one_and_edit_uses_lexical_lead() {
         [vec!["ACC", "AAC", "AAA"]]
     );
 }
+
+#[test]
+fn count_only_matches_family_support_and_reuses_scratch_across_contexts() {
+    use kira_umi::{
+        counting::MoleculeCounter,
+        grouping::{GroupingScratch, count_only},
+    };
+    let hardware = Hardware::scalar();
+    let methods = [
+        GroupingMethod::Unique,
+        GroupingMethod::Percentile,
+        GroupingMethod::Cluster,
+        GroupingMethod::Adjacency,
+        GroupingMethod::Directional,
+        GroupingMethod::FgbioEdit,
+        GroupingMethod::FgbioAdjacency,
+    ];
+    let all = [("AAA", 300), ("AAC", 200), ("ACC", 200), ("CCC", 1)];
+    let mut workspace = GroupingScratch::default();
+    let mut counter = MoleculeCounter::new(4);
+    for length in [4, 0, 1, 2, 4] {
+        let counts: Vec<_> = all[..length]
+            .iter()
+            .map(|&(seq, count)| UmiCount {
+                umi: umi(seq),
+                count,
+            })
+            .collect();
+        counter.clear();
+        for node in &counts {
+            counter.observe(node.umi, node.count).unwrap();
+        }
+        for method in methods {
+            for radius in [0, 1, 3] {
+                let options = GroupingOptions { method, radius };
+                let groups = group(hardware, &counts, options).unwrap();
+                let reads = groups
+                    .iter()
+                    .flat_map(|g| &g.members)
+                    .map(|node| node.count)
+                    .sum::<u64>();
+                let summary = count_only(hardware, &counts, options).unwrap();
+                let reused = counter
+                    .count_with_scratch(hardware, options, &mut workspace)
+                    .unwrap();
+                assert_eq!(summary.families, groups.len());
+                assert_eq!(summary.retained_reads, u128::from(reads));
+                assert_eq!(reused.molecules, groups.len() as u64);
+                assert_eq!(reused.retained_reads, reads);
+            }
+        }
+    }
+}
+
+#[test]
+fn saturated_directional_preserves_roots_and_support_rule() {
+    let observations = [
+        ("CCC", 10),
+        ("AAA", 9),
+        ("CCA", 8),
+        ("CAC", 6),
+        ("ACA", 5),
+        ("ACC", 4),
+    ];
+    let counts: Vec<_> = observations
+        .iter()
+        .map(|&(seq, count)| UmiCount {
+            umi: umi(seq),
+            count,
+        })
+        .collect();
+    for (method, expected) in [
+        (
+            GroupingMethod::Directional,
+            vec![
+                vec!["CCC", "ACA", "ACC"],
+                vec!["AAA"],
+                vec!["CCA"],
+                vec!["CAC"],
+            ],
+        ),
+        (
+            GroupingMethod::FgbioAdjacency,
+            vec![vec!["CCC", "CAC", "ACA", "ACC"], vec!["AAA"], vec!["CCA"]],
+        ),
+    ] {
+        let grouped = group(
+            Hardware::scalar(),
+            &counts,
+            GroupingOptions { method, radius: 3 },
+        )
+        .unwrap();
+        let labels: Vec<Vec<String>> = grouped
+            .iter()
+            .map(|g| g.members.iter().map(|m| m.umi.to_string()).collect())
+            .collect();
+        assert_eq!(labels, expected);
+    }
+}

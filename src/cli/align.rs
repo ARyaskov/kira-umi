@@ -12,7 +12,7 @@ use kira_umi::{
     alignment::{
         FivePrimeEnd, Namespace, five_prime, namespace_with_policy, required_tag, string_tag,
     },
-    grouping::{GroupingMethod, GroupingOptions, UmiCount, group},
+    grouping::{GroupingMethod, GroupingOptions, GroupingScratch, UmiCount},
 };
 use noodles_sam::{
     Header,
@@ -306,7 +306,9 @@ fn visit_groups(
     mut write: impl FnMut(GroupDecisions) -> Result<()>,
     family_id: impl Fn(u64, [usize; 2]) -> u64 + Sync,
 ) -> Result<()> {
-    let compute = |(context, members): (Context, Vec<Template>)| -> Result<GroupDecisions> {
+    let compute = |scratch: &mut GroupingScratch,
+                   (context, members): (Context, Vec<Template>)|
+     -> Result<GroupDecisions> {
         let mut decisions = Vec::new();
         if options.method == GroupingMethod::Percentile {
             decisions.extend(
@@ -321,6 +323,7 @@ fn visit_groups(
             options,
             &context,
             members,
+            scratch,
             |number, representative, template| {
                 let decision = Decision::Family {
                     id: family_id(number, representative),
@@ -336,8 +339,9 @@ fn visit_groups(
         })
     };
     let Some(pool) = pool else {
+        let mut scratch = GroupingScratch::default();
         for group in groups {
-            write(compute(group)?)?;
+            write(compute(&mut scratch, group)?)?;
         }
         return Ok(());
     };
@@ -352,7 +356,12 @@ fn visit_groups(
         if batch.is_empty() {
             break;
         }
-        let ready: Vec<_> = pool.install(|| batch.into_par_iter().map(&compute).collect());
+        let ready: Vec<_> = pool.install(|| {
+            batch
+                .into_par_iter()
+                .map_init(GroupingScratch::default, &compute)
+                .collect()
+        });
         for group in ready {
             write(group?)?;
         }
@@ -364,43 +373,63 @@ fn assign_group(
     hardware: Hardware,
     options: GroupingOptions,
     context: &Context,
-    templates: Vec<Template>,
+    mut templates: Vec<Template>,
+    scratch: &mut GroupingScratch,
     mut visit: impl FnMut(u64, [usize; 2], &Template) -> Result<()>,
 ) -> Result<u64> {
-    let mut by_umi = HashMap::<PackedUmi, Vec<Template>>::new();
-    for template in templates {
-        by_umi.entry(template.umi).or_default().push(template);
+    if let [template] = templates.as_slice() {
+        visit(1, template.records, template)?;
+        return Ok(1);
     }
-    let counts = by_umi
-        .iter()
-        .map(|(&umi, entries)| UmiCount {
-            umi,
-            count: entries.len() as u64,
+    // Store all templates in one allocation and index each contiguous UMI run.
+    templates.sort_unstable_by_key(|template| template.umi);
+    let mut by_umi = HashMap::new();
+    let mut start = 0;
+    for entries in templates.chunk_by(|a, b| a.umi == b.umi) {
+        let end = start + entries.len();
+        by_umi.insert(entries[0].umi, start..end);
+        start = end;
+    }
+    let counts = by_umi.iter().map(|(&umi, range)| UmiCount {
+        umi,
+        count: range.len() as u64,
+    });
+    let mut families = 0;
+    let mut result = Ok(());
+    scratch
+        .visit_aggregated(hardware, counts, options, |counts, members| {
+            if result.is_err() {
+                return;
+            }
+            families += 1;
+            let representative = counts[members[0]].umi;
+            let best = templates[by_umi[&representative].clone()]
+                .iter()
+                .max_by_key(|template| {
+                    (
+                        template.quality,
+                        Reverse(template.records[0].min(template.records[1])),
+                    )
+                })
+                .expect("every family has a representative")
+                .records;
+            for &member in members {
+                for template in &templates[by_umi[&counts[member].umi].clone()] {
+                    if let Err(error) = visit(families, best, template) {
+                        result = Err(error);
+                        return;
+                    }
+                }
+            }
         })
-        .collect::<Vec<_>>();
-    let families = group(hardware, &counts, options).map_err(|error| {
-        format!(
-            "reference {} position {}: {error}",
-            context.ends[0].reference, context.ends[0].position
-        )
-    })?;
-    for (number, family) in families.iter().enumerate() {
-        // Select from the representative UMI, then maximize summed base quality.
-        let best = by_umi[&family.representative]
-            .iter()
-            .max_by_key(|template| {
-                (
-                    template.quality,
-                    Reverse(template.records[0].min(template.records[1])),
-                )
-            })
-            .expect("every family has a representative")
-            .records;
-        for template in family.members.iter().flat_map(|count| &by_umi[&count.umi]) {
-            visit(number as u64 + 1, best, template)?;
-        }
-    }
-    Ok(families.len() as u64)
+        .map_err(|error| {
+            format!(
+                "reference {} position {}: {error}",
+                context.ends[0].reference, context.ends[0].position
+            )
+        })?;
+    result?;
+    Ok(families)
 }
 
 fn add_program(
