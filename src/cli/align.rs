@@ -64,8 +64,15 @@ pub struct Align {
     #[arg(long, value_parser = clap::value_parser!(u32).range(2..=128))]
     partitions: Option<u32>,
     /// Parent directory for temporary files used by disk partitioning.
-    #[arg(long, requires = "partitions")]
+    #[arg(long)]
     temp_dir: Option<PathBuf>,
+    /// Target bytes of decoded records and templates per partition.
+    /// Enables adaptive spill and recursive repartitioning.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1024..))]
+    memory_budget: Option<u64>,
+    /// Stream single-end primary records sorted by exact molecular context.
+    #[arg(long, conflicts_with_all = ["paired", "partitions", "memory_budget", "temp_dir", "threads"])]
+    stream_sorted: bool,
     /// Number of workers for independent molecular contexts.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=128))]
     threads: u16,
@@ -115,6 +122,19 @@ impl Align {
         if self.max_records == 0 {
             return Err("--max-records must be positive".into());
         }
+        if self.temp_dir.is_some() && self.partitions.is_none() && self.memory_budget.is_none() {
+            return Err("--temp-dir requires --partitions or --memory-budget".into());
+        }
+        let partitions = self.partitions.or_else(|| {
+            self.memory_budget.map(|bytes| {
+                if self.stdin == Path::new("-") {
+                    return 8;
+                }
+                let input_bytes =
+                    std::fs::metadata(&self.stdin).map_or(0, |metadata| metadata.len());
+                input_bytes.saturating_mul(4).div_ceil(bytes).clamp(2, 64) as u32
+            })
+        });
         let policy = AlignmentPolicy {
             paired: self.paired,
             mapping: self.mapping,
@@ -138,9 +158,26 @@ impl Align {
             None
         };
         let mut header = reader.header().clone();
-        add_program(&mut header, options, self.partitions, self.mapping)?;
+        add_program(&mut header, options, partitions, self.mapping)?;
         let mut stats = FilterStats::default();
-        if let Some(partitions) = self.partitions {
+        if self.stream_sorted {
+            write_output(self.stdout, header, reference, |writer| {
+                stream_sorted(
+                    &mut reader,
+                    SortedStream {
+                        writer,
+                        grouping: options,
+                        hardware,
+                        operation,
+                        scratch: GroupingScratch::default(),
+                        family_offset: 0,
+                    },
+                    policy,
+                    self.max_records,
+                    &mut stats,
+                )
+            })?;
+        } else if let Some(partitions) = partitions {
             let workspace = match self.temp_dir {
                 Some(parent) => tempfile::TempDir::with_prefix_in("kira-umi-", parent),
                 None => tempfile::TempDir::with_prefix("kira-umi-"),
@@ -151,6 +188,7 @@ impl Align {
                 external::Options {
                     partitions: partitions as usize,
                     max_records: self.max_records,
+                    memory_budget: self.memory_budget,
                     policy,
                     hardware,
                     grouping: options,
@@ -430,6 +468,109 @@ fn assign_group(
         })?;
     result?;
     Ok(families)
+}
+
+struct StreamContext {
+    key: Context,
+    records: Vec<Record>,
+    templates: Vec<Template>,
+}
+
+struct SortedStream<'a> {
+    writer: &'a mut BamWriter,
+    grouping: GroupingOptions,
+    hardware: Hardware,
+    operation: Operation,
+    scratch: GroupingScratch,
+    family_offset: u64,
+}
+
+impl SortedStream<'_> {
+    fn flush(&mut self, batch: StreamContext) -> Result<()> {
+        let initial = if self.grouping.method == GroupingMethod::Percentile {
+            Decision::Filtered
+        } else {
+            Decision::Unchanged
+        };
+        let mut decisions = vec![Decision::Unchanged; batch.records.len()];
+        for template in &batch.templates {
+            decisions[template.records[0]] = initial;
+        }
+        self.family_offset += assign_group(
+            self.hardware,
+            self.grouping,
+            &batch.key,
+            batch.templates,
+            &mut self.scratch,
+            |number, winner, template| {
+                decisions[template.records[0]] = Decision::Family {
+                    id: self.family_offset + number,
+                    winner: winner == template.records,
+                };
+                Ok(())
+            },
+        )?;
+        for (mut record, decision) in batch.records.into_iter().zip(decisions) {
+            write_record(self.writer, &mut record, decision, self.operation)?;
+        }
+        Ok(())
+    }
+}
+
+fn stream_sorted(
+    reader: &mut BamReader,
+    mut stream: SortedStream<'_>,
+    policy: AlignmentPolicy,
+    max_records: usize,
+    stats: &mut FilterStats,
+) -> Result<()> {
+    let header = reader.header().clone();
+    let mut pending: Option<StreamContext> = None;
+    let mut record = Record::default();
+    while reader
+        .read_record_buf(&mut record)
+        .map_err(io::Error::other)?
+    {
+        if record.flags().is_segmented() || is_alternate(&record) {
+            return Err("--stream-sorted requires single-end primary alignments".into());
+        }
+        if policy.mapping.accepts_primary(&record, stats)? {
+            let (key, mut template) =
+                make_template(&header, std::slice::from_ref(&record), [0; 2], policy)?;
+            if let Some(batch) = &pending {
+                if key < batch.key {
+                    return Err("--stream-sorted input is not sorted by molecular context".into());
+                }
+                if key != batch.key {
+                    stream.flush(pending.take().unwrap())?;
+                }
+            }
+            let batch = pending.get_or_insert_with(|| StreamContext {
+                key,
+                records: Vec::new(),
+                templates: Vec::new(),
+            });
+            template.records = [batch.records.len(); 2];
+            batch.templates.push(template);
+        }
+        if let Some(batch) = &mut pending {
+            if batch.records.len() >= max_records {
+                return Err("streamed molecular context exceeds --max-records".into());
+            }
+            batch.records.push(std::mem::take(&mut record));
+        } else {
+            write_record(
+                stream.writer,
+                &mut record,
+                Decision::Unchanged,
+                stream.operation,
+            )?;
+        }
+    }
+    if let Some(batch) = pending {
+        stream.flush(batch)?;
+    }
+    Ok(())
 }
 
 fn add_program(

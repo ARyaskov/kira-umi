@@ -266,3 +266,132 @@ fn parallel_workers_preserve_family_assignments_and_record_order() {
     assert_eq!(run("1", false), run("4", false));
     assert_eq!(run("1", true), run("4", true));
 }
+
+#[test]
+fn adaptive_spill_preserves_families_under_name_skew_and_deep_coverage() {
+    use std::fmt::Write as _;
+    let temp = tempfile::tempdir().unwrap();
+    let mut input = HEADER.to_owned();
+    for i in 0..96 {
+        let position = if i < 64 { 10 } else { 100 + i };
+        let umi = if i < 56 { "AAA" } else { "AAC" };
+        let quality = if i == 33 { 'I' } else { '5' };
+        writeln!(
+            input,
+            "r{i}\t99\tchr1\t{position}\t60\t1M\t=\t500\t{}\tA\t{quality}\tRX:Z:{umi}\tRG:Z:r1",
+            501 - position
+        )
+        .unwrap();
+    }
+    for i in (0..96).rev() {
+        let position = if i < 64 { 10 } else { 100 + i };
+        let umi = if i < 56 { "AAA" } else { "AAC" };
+        writeln!(
+            input,
+            "r{i}\t147\tchr1\t500\t60\t1M\t=\t{position}\t{}\tT\t5\tRX:Z:{umi}\tRG:Z:r1",
+            position - 501
+        )
+        .unwrap();
+    }
+    input.push_str("r33\t355\tchr1\t50\t60\t1M\t=\t500\t451\tA\t5\tRG:Z:r1\n");
+    for command in ["group", "markdup", "dedup"] {
+        let expected = temp.path().join("expected.sam");
+        let adaptive = temp.path().join("adaptive.sam");
+        let automatic = temp.path().join("automatic.sam");
+        success(run(temp.path(), &input, &expected, &[command, "--paired"]));
+        success(run(
+            temp.path(),
+            &input,
+            &adaptive,
+            &[
+                command,
+                "--paired",
+                "--partitions",
+                "2",
+                "--memory-budget",
+                "4096",
+            ],
+        ));
+        success(run(
+            temp.path(),
+            &input,
+            &automatic,
+            &[command, "--paired", "--memory-budget", "8192"],
+        ));
+        assert_eq!(
+            normalize_families(&rows(&expected)),
+            normalize_families(&rows(&adaptive))
+        );
+        assert_eq!(rows(&adaptive), rows(&automatic));
+        if command == "dedup" {
+            let saved = rows(&adaptive);
+            assert_eq!(saved.len(), 67);
+            assert!(saved[0].starts_with("r33\t99\t"));
+            assert!(saved.last().unwrap().starts_with("r33\t355\t"));
+        }
+    }
+}
+
+#[test]
+fn stream_sorted_matches_in_memory_and_rejects_repeated_contexts() {
+    use std::fmt::Write as _;
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("streamed.sam");
+    let expected = temp.path().join("expected.sam");
+    let mut input = HEADER.to_owned();
+    for i in 1..=24 {
+        // A clipped read shares the same unclipped key as its untrimmed sibling.
+        writeln!(
+            input,
+            "a{i}\t0\tchr1\t{i}\t60\t2M\t*\t0\t0\tAA\tII\tRX:Z:AAA\tRG:Z:r1"
+        )
+        .unwrap();
+        if i == 4 {
+            input.push_str("u\t4\t*\t0\t0\t*\t*\t0\t0\tA\tI\n");
+        }
+        writeln!(
+            input,
+            "b{i}\t0\tchr1\t{}\t60\t1S1M\t*\t0\t0\tAA\t55\tRX:Z:AAC\tRG:Z:r1",
+            i + 1
+        )
+        .unwrap();
+    }
+    for command in ["group", "markdup", "dedup"] {
+        success(run(temp.path(), &input, &expected, &[command]));
+        success(run(
+            temp.path(),
+            &input,
+            &output,
+            &[command, "--stream-sorted", "--max-records", "3"],
+        ));
+        assert_eq!(rows(&output), rows(&expected));
+    }
+    let before = fs::read_to_string(&output).unwrap();
+    input.push_str("repeat\t0\tchr1\t10\t60\t1M\t*\t0\t0\tA\tI\tRX:Z:AAA\tRG:Z:r1\n");
+    let failure = run(temp.path(), &input, &output, &["group", "--stream-sorted"]);
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("not sorted by molecular context"));
+    assert_eq!(fs::read_to_string(output).unwrap(), before);
+}
+
+#[test]
+fn adaptive_budget_rejects_unsplittable_name_group() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("output.sam");
+    let input = format!(
+        "{HEADER}{}",
+        concat!(
+            "paired\t99\tchr1\t10\t60\t1M\t=\t20\t11\tA\tI\tRX:Z:AAA\tRG:Z:r1\n",
+            "paired\t147\tchr1\t20\t60\t1M\t=\t10\t-11\tT\tI\tRX:Z:AAA\tRG:Z:r1\n",
+        )
+    );
+    let failed = run(
+        temp.path(),
+        &input,
+        &output,
+        &["group", "--paired", "--memory-budget", "1024"],
+    );
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("one read-name group exceeds"));
+    assert!(!output.exists());
+}
