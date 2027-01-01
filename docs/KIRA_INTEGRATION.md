@@ -8,7 +8,7 @@ or call a separately owned API to avoid dependency cycles.
 | Project | Inspected default revision | Boundary |
 | --- | --- | --- |
 | [kira-fastq](https://github.com/ARyaskov/kira-fastq) | `4d1ed9b6ea7ff55185b4a81be5a1402227a1373a` | Linked at 0.5.0. Borrowed `FastqRecord`, paired and interleaved readers with ID checking, path/stream readers, and existing FASTQ writers handle parsing, multiline input, and compression. The adapter owns extraction only. |
-| [kira-bam](https://github.com/ARyaskov/kira-bam) | `f79077389293390ea979b2c8d85088ad1c005b90` | Linked at 0.6.0 with its compatible `noodles-sam` 0.93.0 record types. Reuses `BamReader`, `BamWriter`, decoded records, headers, tags, and BGZF. Upstream `mark_duplicates_in_memory` uses coordinate-sorted records and a generic duplicate key. Its private unclipping helper and mate-CIGAR approximations do not provide the full resolved UMI template context. Native grouping owns the molecular key and reuses upstream transports. |
+| [kira-bam](https://github.com/ARyaskov/kira-bam) | `f79077389293390ea979b2c8d85088ad1c005b90` | Linked at 0.6.4 with its compatible `noodles-sam` 0.96.0 record types. Reuses `BamReader`, `BamWriter`, decoded records, headers, tags, and BGZF. Upstream `mark_duplicates_in_memory` uses coordinate-sorted records and a generic duplicate key. Its private unclipping helper and mate-CIGAR approximations do not provide the full resolved UMI template context. Native grouping owns the molecular key and reuses upstream transports. |
 | [kira-ls-aligner](https://github.com/ARyaskov/kira-ls-aligner) | `a5d84356231e7f6f04023f562936d6fcf8d7dbdd` | 0.9.0 exposes `ReadBatcher`, `SamFormatter`, and reference readers. The current handoff is aligned BAM/SAM plus barcode tags or preserved names. Direct structured and tag-preserving handoff requires an adapter and integration fixtures. |
 | [kira-bio-tools](https://github.com/ARyaskov/kira-bio-tools) | `5726aa313d1027cbb3afa4eac267b69b87a74f49` | 0.11.0 exposes BAM, pileup, and variant modules. Deduplicated BAM is the interoperability route. Family-aware pileups require an explicit per-molecule input policy. |
 | [kira_kv_engine](https://github.com/ARyaskov/kira_kv_engine) | `0b27a4cbcd716c4805af39e609f0a3f86c10267b` | 0.13.2 exposes exact U64 lookup, MPH variants, PGM, hybrid indexes, and membership policy. A static dictionary remains a candidate for an independently benchmarked optimization. The current index uses exact packed key lookup and may represent identifiers wider than 64 bits. |
@@ -26,3 +26,8 @@ or call a separately owned API to avoid dependency cycles.
 Additional direct dependencies are `clap` 4.6.10, `rayon` 1.12.0,
 `regex` 1.13.2, and `tempfile` 3.27.0. The lockfile records transitive versions.
 Routine runtime use requires no Python, Java, or reference downloads.
+
+Run `python3 scripts/check_downstream.py` to build and run a separate Rust
+consumer with a fresh dependency resolution. It passes a record from
+`kira-bam` and a tag from `noodles-sam` to the public alignment API.
+Keep these dependencies in sync in both lockfiles and in the consumer.
