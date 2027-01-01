@@ -1,3 +1,5 @@
+#![cfg(feature = "cli")]
+
 use std::{fs, process::Command};
 #[test]
 fn multi_level_runs_preserve_counts_order_and_direct_mex() {

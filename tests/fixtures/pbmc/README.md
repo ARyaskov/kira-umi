@@ -1,0 +1,12 @@
+# PBMC 1k v3 feature observations
+
+Source: [10x Genomics PBMC 1k v3](https://www.10xgenomics.com/datasets/1-k-pbm-cs-from-a-healthy-donor-v-3-chemistry-3-standard-3-0-0)
+([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
+The table aggregates six chromosome 21 alignments by raw UR for one CB
+and one STARsolo GX assignment (STAR 2.7.11b, GRCh38, Ensembl 93).
+Asterisks denote missing sample and library labels.
+
+There are three distinct identifiers. The last two differ by one base.
+Directional grouping joins the singleton to the identifier observed twice.
+The other three reads form a separate family. These expectations follow
+from the raw observations and grouping rule, independent of CLI output.

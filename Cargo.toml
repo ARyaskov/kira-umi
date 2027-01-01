@@ -9,6 +9,14 @@ repository = "https://github.com/ARyaskov/kira-umi"
 categories = ["science::bioinformatics::sequence-analysis", "command-line-utilities"]
 keywords = ["umi", "bioinformatics", "sequencing"]
 
+[features]
+default = ["cli"]
+cli = ["dep:clap", "dep:flate2", "dep:kira-fastq", "dep:rayon", "dep:tempfile"]
+
+[[bin]]
+name = "kira-umi"
+required-features = ["cli"]
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
@@ -17,18 +25,18 @@ codegen-units = 1
 unsafe_op_in_unsafe_fn = "deny"
 
 [dependencies]
-clap = { version = "4.6.10", features = ["derive"] }
-flate2 = { version = "1.2.0", default-features = false, features = ["zlib-rs"] }
-kira-fastq = "0.5.0"
+clap = { version = "4.6.10", features = ["derive"], optional = true }
+flate2 = { version = "1.2.0", default-features = false, features = ["zlib-rs"], optional = true }
+kira-fastq = { version = "0.5.0", optional = true }
 kira-bam = "0.6.4"
 kira-count = { version = "0.2.0", default-features = false }
 # Match kira-bam's alignment record types.
 noodles-sam = "0.96.0"
-rayon = "1.12.0"
+rayon = { version = "1.12.0", optional = true }
 regex = { version = "1.13.2", default-features = false, features = ["std", "perf"] }
 # kira-count 0.2.0 pins this exact serde_json release.
 serde_json = { version = "=1.0.157", features = ["arbitrary_precision"] }
-tempfile = "3.27.0"
+tempfile = { version = "3.27.0", optional = true }
 
 [dev-dependencies]
 kira-scio = "0.4.1"

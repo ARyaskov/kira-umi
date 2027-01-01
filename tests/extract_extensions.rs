@@ -1,3 +1,5 @@
+#![cfg(feature = "cli")]
+
 use std::{
     io::Write,
     process::{Command, Output, Stdio},

@@ -1,3 +1,5 @@
+#![cfg(feature = "cli")]
+
 use std::{collections::BTreeMap, fs, process::Command};
 
 #[test]

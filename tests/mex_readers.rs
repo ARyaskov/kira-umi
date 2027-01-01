@@ -1,3 +1,5 @@
+#![cfg(feature = "cli")]
+
 use flate2::read::GzDecoder;
 use kira_matrix::market::{MarketMatrix, read_matrix_market};
 use std::{
