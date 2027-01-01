@@ -1,5 +1,7 @@
 //! Exact UMI grouping, barcode processing and molecular counting.
 //!
+//! Minimum supported compiler: Rust 1.100.1.
+//!
 //! Disable default features for the library core. Enable `bam` for the
 //! `alignment` module. The default `cli` feature includes `bam` and builds
 //! the command-line application.

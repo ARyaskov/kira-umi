@@ -86,3 +86,23 @@ fn saturated_radius_needs_no_distance_checks() {
     assert_eq!(result, [0, 1, 2]);
     assert_eq!(stats.distance_checks, 0);
 }
+
+#[test]
+fn pbmc_scalar_and_runtime_kernels_find_the_same_single_substitution() {
+    let keys: Vec<_> = include_str!("fixtures/pbmc/umis.tsv")
+        .lines()
+        .skip(1)
+        .map(|row| PackedUmi::encode(row.split('\t').nth(4).unwrap().as_bytes()).unwrap())
+        .collect();
+    let scalar = Hardware::scalar();
+    assert_eq!(scalar.kernel_name(), "scalar");
+    for hardware in [scalar, Hardware::detect().unwrap()] {
+        let index = NeighborIndex::new(hardware, &keys, 1).unwrap();
+        let mut found = Vec::new();
+        for (query, expected) in keys.iter().zip([&[0][..], &[1, 2], &[1, 2]]) {
+            index.query(*query, &mut found).unwrap();
+            found.sort_unstable();
+            assert_eq!(found, expected, "{}", hardware.kernel_name());
+        }
+    }
+}

@@ -15,13 +15,13 @@ enum Kernel {
     Neon,
 }
 
-/// The current process does not have the required instruction set.
+/// Compatibility error type retained for callers of [`Hardware::detect`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UnsupportedHardware;
 
 impl fmt::Display for UnsupportedHardware {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("kira-umi requires x86_64 with OS-enabled AVX2 or aarch64 with NEON")
+        f.write_str("requested hardware acceleration is unavailable")
     }
 }
 

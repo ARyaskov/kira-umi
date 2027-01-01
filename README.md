@@ -5,14 +5,37 @@ deduplication, molecular counting, and aligned and tabular consensus.
 
 ## Build
 
-Use Rust **1.100.1** and a native C build toolchain for the BGZF dependency from
-`kira-bam`. Packed-distance queries use AVX2 or NEON when detected at runtime. The
-portable scalar kernel supports other CPUs.
+**Rust >= 1.100.1** is supported. The checkout pins the minimum version for
+reproducible builds. The default CLI and the `bam` feature also need a C
+compiler for libdeflate. Packed-distance queries use AVX2 or NEON when
+available and fall back to a portable scalar implementation.
 
 ```sh
 cargo build --release --locked
 cargo run --release --locked -- --help
 ```
+
+## Use as a Rust library
+
+For barcode processing, grouping, counting, consensus and neighbor search,
+use the library core.
+
+```toml
+[dependencies]
+kira-umi = { version = "0.1.0", default-features = false }
+```
+
+For SAM/BAM alignment primitives, enable `bam` on the same dependency.
+
+```toml
+[dependencies]
+kira-umi = { version = "0.1.0", default-features = false, features = ["bam"] }
+```
+
+The default `cli` feature includes `bam`, the command-line program and
+GTF-based assignment through `kira-count`. Library-only builds can count
+observations that have already been assigned to a feature. Run
+`cargo doc --open --no-deps` for executable examples.
 
 ## Extract and group
 

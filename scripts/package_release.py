@@ -29,6 +29,13 @@ def smoke(binary, version):
     if counted.splitlines()[-1] != "s\tl\tc\tg\t1\t4\t4":
         raise SystemExit("release binary failed molecular counting smoke test")
 
+    fixture = Path(__file__).resolve().parents[1] / "tests/fixtures/pbmc/umis.tsv"
+    result = subprocess.check_output(
+        [binary.resolve(), "count-tab", "--stdin", fixture, "--method", "directional"], text=True
+    )
+    if result.splitlines()[1:] != ["*\t*\tAAAGAACGTCTGCAAT\tENSG00000205581\t2\t6\t6"]:
+        raise SystemExit("release binary failed PBMC directional grouping")
+
 
 def pack(files, destination, windows):
     if windows:
