@@ -79,7 +79,7 @@ fn resolve_after_raw_correction_and_drop_cross_gene_ties_per_cell() {
     let args = ["--count-profile", "cellranger", "--umi-tag", "UR"];
     assert_eq!(
         data(run(&rows, &args)),
-        "*\t*\ta\tx\t1\t3\t3\n*\t*\ta\ty\t0\t3\t0\n*\t*\ta\tz\t0\t1\t0\n*\t*\tb\ty\t2\t2\t2"
+        "*\t*\ta\tx\t1\t3\t3\n*\t*\ta\ty\t0\t3\t0\n*\t*\ta\tz\t0\t1\t0\n*\t*\tb\ty\t1\t2\t2"
     );
     assert!(
         !run(&[("a", "x", "UR:Z:AAA\tUY:Z:II", 1)], &args)
@@ -178,4 +178,89 @@ fn pbmc_corrected_ub_is_final_within_each_assigned_gene() {
             "*\t*\tTAGATCGTCACAACCA\tENSG00000280433\t1\t2\t2",
         )
     );
+}
+
+// Raw observations and expected UB labels from PBMC 1k v3, chromosome 21.
+// Only the input fields are supplied to the CLI, never the corrected tags.
+#[test]
+fn pbmc_equal_support_and_one_step_corrections_match_the_read_labels() {
+    let mut rows = [
+        (
+            "GAGGCAAAGTCACGAG",
+            "ENSG00000275895",
+            "UR:Z:GTAAAAGGACAA",
+            25,
+        ),
+        (
+            "GAGGCAAAGTCACGAG",
+            "ENSG00000275895",
+            "UR:Z:GTACAAGGACAA",
+            17,
+        ),
+        (
+            "TTACAGGGTGATTCTG",
+            "ENSG00000142168",
+            "UR:Z:TAGTAAAGCCTT",
+            25,
+        ),
+        (
+            "TTACAGGGTGATTCTG",
+            "ENSG00000142168",
+            "UR:Z:TCGTAAAGCCTT",
+            25,
+        ),
+        (
+            "TTACAGGGTGATTCTG",
+            "ENSG00000142168",
+            "UR:Z:TCGTCAAGCCTT",
+            17,
+        ),
+    ];
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = tmp.path().join("audit.tsv");
+    for extra in [
+        &[][..],
+        &[
+            "--threads",
+            "2",
+            "--memory-budget",
+            "2048",
+            "--max-entries",
+            "1",
+        ],
+    ] {
+        let mut args = vec![
+            "--count-profile",
+            "cellranger",
+            "--umi-tag",
+            "UR",
+            "--umi-audit",
+            audit.to_str().unwrap(),
+        ];
+        args.extend(extra);
+        assert_eq!(
+            data(run(&rows, &args)),
+            concat!(
+                "*\t*\tGAGGCAAAGTCACGAG\tENSG00000275895\t1\t2\t2\n",
+                "*\t*\tTTACAGGGTGATTCTG\tENSG00000142168\t2\t3\t3"
+            )
+        );
+        let labels = fs::read_to_string(&audit).unwrap();
+        let pairs: Vec<_> = labels
+            .lines()
+            .skip(1)
+            .map(|l| l.split('\t').skip(4).collect::<Vec<_>>())
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ["GTAAAAGGACAA", "GTACAAGGACAA", "1"],
+                ["GTACAAGGACAA", "GTACAAGGACAA", "1"],
+                ["TAGTAAAGCCTT", "TCGTAAAGCCTT", "1"],
+                ["TCGTAAAGCCTT", "TCGTCAAGCCTT", "1"],
+                ["TCGTCAAGCCTT", "TCGTCAAGCCTT", "1"],
+            ]
+        );
+        rows.reverse();
+    }
 }

@@ -20,8 +20,8 @@ pub(super) struct Assignment {
     pub reads: u64,
 }
 
-// Only strictly stronger neighbors can absorb an observation. Process
-// strongest first so that parent links always lead to a resolved root.
+// Rank the original observations, including the query itself. A winning
+// neighbor can have its own correction, but each read moves at most one base.
 fn collapse(
     hardware: Hardware,
     support: HashMap<PackedUmi, u64>,
@@ -33,21 +33,17 @@ fn collapse(
         }
         return Ok(support);
     }
-    let mut keys: Vec<_> = support.keys().copied().collect();
-    keys.sort_unstable_by_key(|key| (std::cmp::Reverse(support[key]), *key));
+    let keys: Vec<_> = support.keys().copied().collect();
     let index = NeighborIndex::new(hardware, &keys, 1)?;
     let mut hits = Vec::new();
-    let mut roots = Vec::with_capacity(keys.len());
     let mut corrected = HashMap::new();
-    for (i, &umi) in keys.iter().enumerate() {
+    for &umi in &keys {
         index.query(umi, &mut hits)?;
         let root = hits
             .iter()
-            .copied()
-            .filter(|&j| j < i && support[&keys[j]] > support[&umi])
-            .min()
-            .map_or(umi, |j| roots[j]);
-        roots.push(root);
+            .map(|&j| keys[j])
+            .max_by_key(|key| (support[key], *key))
+            .unwrap_or(umi);
         record(umi, root, support[&umi]);
         *corrected.entry(root).or_default() += support[&umi];
     }

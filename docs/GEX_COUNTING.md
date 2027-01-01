@@ -9,9 +9,14 @@ cross-gene conflict resolution is still needed. The profile
 does not silently substitute raw UMIs. Use `--umi-tag UR` or `--umi-tag RX`
 for raw observations. UY or QX is validated when present.
 
-For raw input only, each UMI within a gene points to its most abundant strictly stronger
-Hamming-one neighbor. Lexical order breaks ties between candidate parents.
-Pool support at the root. For each corrected UMI across genes, retain only
+For raw input only, compare each UMI with itself and all observed
+Hamming-one neighbors in its gene. Select the highest original read
+support, breaking ties in favor of the lexicographically greatest DNA
+sequence (A < C < G < T). Apply that substitution once, even if the
+chosen neighbor itself maps elsewhere. This replaces the previous
+strict-abundance rule. QC reports the method as `one-step-abundance`.
+
+Pool support by the resulting sequence. For each corrected UMI across genes, retain only
 a unique maximum by pooled support, dropping tied maxima entirely.
 Resolve conflicts independently per sample, library and cell. A gene that
 loses every molecule retains an audit row with zero retained support.
@@ -31,5 +36,8 @@ the profile.
 The corrected-UB regression uses eligible observations from chromosome 21
 of [10x Genomics PBMC 1k v3](https://www.10xgenomics.com/datasets/1-k-pbm-cs-from-a-healthy-donor-v-3-chemistry-3-standard-3-0-0)
 (Cell Ranger 3.0.0, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
-The test retains the CB, GX, UB and xf fields, strips the single GEM group
-suffix and replaces unrelated alignment fields with placeholders.
+The tests project CB, GX, xf and either UB or UR, strip the single GEM
+group suffix and replace unrelated alignment fields with placeholders.
+The raw regression checks both an equal-support pair and a three-UMI
+chain against the observed UB labels without supplying those labels
+to the counter.

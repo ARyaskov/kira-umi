@@ -261,7 +261,7 @@ fn gex_counts_retained_families_after_gene_conflicts_and_explains_exclusions() {
     assert_eq!(report["exclusions"]["xf"], 1);
     assert_eq!(
         report["provenance"]["parameters"]["method"],
-        "strict-abundance"
+        "one-step-abundance"
     );
 }
 

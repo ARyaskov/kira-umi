@@ -206,7 +206,7 @@ impl Report {
                     == "UB";
             let default_method = match (gex, corrected) {
                 (_, true) => "unique",
-                (true, false) => "strict-abundance",
+                (true, false) => "one-step-abundance",
                 _ => "directional",
             };
             params.entry("method").or_insert(default_method.into());
