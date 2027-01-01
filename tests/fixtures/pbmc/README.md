@@ -15,3 +15,7 @@ The SAM file retains the original genomic coordinates, strand, CIGAR,
 mapping quality and UR, CB and GX tags. Read names are replaced and bases
 and qualities are omitted. The records are reverse-strand 91M alignments,
 so their one-based five-prime ends are POS + 90.
+
+The GTF contains one [Ensembl 93 exon](https://ftp.ensembl.org/pub/release-93/gtf/homo_sapiens/)
+covering all six reads. The annotation test removes GX before assignment
+and uses the original STARsolo label as its expected gene.

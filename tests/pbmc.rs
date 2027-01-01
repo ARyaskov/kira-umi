@@ -103,3 +103,35 @@ fn pbmc_alignment_api_recovers_the_observed_umis_and_reverse_ends() {
         .collect();
     assert_eq!(support, expected);
 }
+
+#[cfg(feature = "cli")]
+#[test]
+fn pbmc_annotation_recovers_the_star_gene_without_gx() {
+    let scratch = tempfile::tempdir().unwrap();
+    let input = scratch.path().join("untagged.sam");
+    let sam = include_str!("fixtures/pbmc/reads.sam").replace("\tGX:Z:ENSG00000205581", "");
+    assert!(!sam.contains("GX:"));
+    std::fs::write(&input, sam).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_kira-umi"))
+        .args(["count", "--stdin"])
+        .arg(input)
+        .args([
+            "--annotation",
+            "tests/fixtures/pbmc/exon.gtf",
+            "--annotation-policy",
+            "transcript",
+            "--strandedness",
+            "forward",
+            "--umi-tag",
+            "UR",
+            "--per-cell",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        text.lines().skip(1).collect::<Vec<_>>(),
+        ["*\t*\tAAAGAACGTCTGCAAT\tENSG00000205581\t2\t6\t6"]
+    );
+}
