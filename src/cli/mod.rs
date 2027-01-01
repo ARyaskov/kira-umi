@@ -2,6 +2,7 @@ mod align;
 mod alignment_counts;
 mod barcodes;
 mod consensus;
+mod duplex_group;
 mod io;
 mod mapping;
 mod matrix;
@@ -30,6 +31,8 @@ enum Command {
     Correct(barcodes::Correct),
     /// Annotate alignment records with molecular family IDs.
     Group(align::Align),
+    /// Group duplex templates carrying mate-ordered UMI pairs.
+    DuplexGroup(duplex_group::DuplexGroup),
     /// Recompute duplicate flags in inferred molecular families.
     Markdup(align::Align),
     /// Copy a molecular barcode suffix from read names to SAM tags.
@@ -59,6 +62,7 @@ impl Args {
             Command::Extract(args) => args.run(),
             Command::Whitelist(args) => args.run(),
             Command::Correct(args) => args.run(hardware),
+            Command::DuplexGroup(args) => args.run(hardware),
             Command::Group(args) => args.run(hardware, align::Operation::Group),
             Command::Markdup(args) => args.run(hardware, align::Operation::Mark),
             Command::CopyUmi(args) => args.run(),
