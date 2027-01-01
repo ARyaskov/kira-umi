@@ -22,3 +22,19 @@ Supply dataset-level exact whitelist frequencies for the barcode
 correction workflow described in the
 [Cell Ranger GEX algorithm](https://www.10xgenomics.com/support/software/cell-ranger/latest/algorithms-overview/cr-gex-algorithm).
 This mode covers barcode correction under the model above.
+
+## Barcode discovery
+
+`whitelist --discovery top-reads --expected-cells N` ranks by read
+support. `--discovery top-umis --expected-cells N` ranks by exact
+distinct UMIs and requires a structure with both cell and UMI segments.
+The second output column always reports read support as input for
+correction priors.
+
+`--discovery knee` selects the point farthest above the chord joining
+the first and last points on a log-rank versus log-read-support plot.
+It keeps all barcodes at or above the selected read count. An explicit
+`--expected-cells` can cap the result. A flat curve, a curve with no
+point above the chord, or fewer than three candidates retains all
+candidates. These are barcode ranking methods. Cell calling with an
+ambient RNA model requires a feature matrix.

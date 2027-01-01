@@ -573,6 +573,13 @@ impl Extraction {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum DiscoveryMethod {
+    TopReads,
+    TopUmis,
+    Knee,
+}
+
 #[derive(Args)]
 pub struct Whitelist {
     #[arg(long, default_value = "-")]
@@ -584,7 +591,10 @@ pub struct Whitelist {
     #[arg(long, default_value_t = 1)]
     min_reads: u64,
     #[arg(long)]
-    expected_cells: usize,
+    expected_cells: Option<usize>,
+    /// Rank by reads, distinct UMIs, or log-rank knee.
+    #[arg(long, value_enum, default_value = "top-reads")]
+    discovery: DiscoveryMethod,
 }
 
 impl Whitelist {
@@ -596,23 +606,38 @@ impl Whitelist {
             .structure
             .parse()?
             .ok_or("specify --bc-pattern or --read-structure")?;
-        if self.expected_cells == 0 {
-            return Err("--expected-cells must be positive".into());
-        }
+        let expected_cells = match self.expected_cells {
+            Some(0) => return Err("--expected-cells must be positive".into()),
+            Some(n) => n,
+            None if matches!(self.discovery, DiscoveryMethod::Knee) => usize::MAX,
+            None => return Err("--expected-cells is required for top-reads and top-umis".into()),
+        };
         let mut reader = reader(&self.stdin)?;
         let mut extracted = ExtractedRead::default();
         let mut discovery = BarcodeDiscovery::default();
         let mut unmatched = 0u64;
         while let Some(record) = reader.next()? {
             match structure.extract_into(record.seq(), record.qual(), &mut extracted) {
-                Ok(()) => discovery.observe(PackedUmi::encode(&extracted.cell)?)?,
+                Ok(()) => {
+                    let cell = PackedUmi::encode(&extracted.cell)?;
+                    if matches!(self.discovery, DiscoveryMethod::TopUmis) {
+                        discovery.observe_umi(cell, PackedUmi::encode(&extracted.umi)?)?;
+                    } else {
+                        discovery.observe(cell)?;
+                    }
+                }
                 Err(BarcodeError::RegexNoMatch) => unmatched += 1,
                 Err(error) => return Err(error.into()),
             }
         }
         report_unmatched(unmatched);
         Destination::with_text(self.stdout, |writer| {
-            for (barcode, reads) in discovery.ranked(self.min_reads, self.expected_cells) {
+            let ranked = match self.discovery {
+                DiscoveryMethod::TopReads => discovery.ranked(self.min_reads, expected_cells),
+                DiscoveryMethod::TopUmis => discovery.ranked_umis(self.min_reads, expected_cells),
+                DiscoveryMethod::Knee => discovery.knee(self.min_reads, expected_cells),
+            };
+            for (barcode, reads) in ranked {
                 writeln!(writer, "{barcode}\t{reads}")?;
             }
             Ok(())

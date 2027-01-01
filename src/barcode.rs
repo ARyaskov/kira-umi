@@ -2,7 +2,13 @@
 
 use crate::{Hardware, PackedUmi, SequenceError, neighbors::NeighborIndex};
 use regex::bytes::{Regex, RegexBuilder};
-use std::{collections::BTreeMap, error::Error, fmt, ops::Range, str::FromStr};
+use std::{
+    collections::{BTreeMap, HashSet},
+    error::Error,
+    fmt,
+    ops::Range,
+    str::FromStr,
+};
 
 #[derive(Clone, Copy, Debug)]
 enum SegmentKind {
@@ -581,23 +587,93 @@ impl BarcodeWhitelist {
 /// Observed read support by barcode within a single sample/library namespace.
 #[derive(Default)]
 pub struct BarcodeDiscovery {
-    counts: BTreeMap<PackedUmi, u64>,
+    counts: BTreeMap<PackedUmi, BarcodeSupport>,
+    seen_umis: HashSet<(PackedUmi, PackedUmi)>,
+}
+
+#[derive(Default)]
+struct BarcodeSupport {
+    reads: u64,
+    umis: u64,
 }
 
 impl BarcodeDiscovery {
     pub fn observe(&mut self, barcode: PackedUmi) -> Result<(), BarcodeError> {
-        let count = self.counts.entry(barcode).or_default();
-        *count = count.checked_add(1).ok_or(BarcodeError::CountOverflow)?;
+        let support = self.counts.entry(barcode).or_default();
+        support.reads = support
+            .reads
+            .checked_add(1)
+            .ok_or(BarcodeError::CountOverflow)?;
+        Ok(())
+    }
+
+    pub fn observe_umi(&mut self, barcode: PackedUmi, umi: PackedUmi) -> Result<(), BarcodeError> {
+        let support = self.counts.entry(barcode).or_default();
+        support.reads = support
+            .reads
+            .checked_add(1)
+            .ok_or(BarcodeError::CountOverflow)?;
+        if self.seen_umis.insert((barcode, umi)) {
+            support.umis += 1;
+        }
         Ok(())
     }
 
     pub fn ranked(self, min_reads: u64, max_barcodes: usize) -> Vec<(PackedUmi, u64)> {
+        self.rank(min_reads, max_barcodes, false)
+    }
+
+    /// Rank by exact distinct UMI support, with read support and barcode
+    /// order as tie-breakers. Return read counts for use as correction priors.
+    pub fn ranked_umis(self, min_reads: u64, max_barcodes: usize) -> Vec<(PackedUmi, u64)> {
+        self.rank(min_reads, max_barcodes, true)
+    }
+
+    fn rank(self, min_reads: u64, max_barcodes: usize, by_umi: bool) -> Vec<(PackedUmi, u64)> {
         let mut rows: Vec<_> = self
             .counts
             .into_iter()
-            .filter(|(_, reads)| *reads >= min_reads)
+            .filter(|(_, support)| support.reads >= min_reads)
+            .map(|(barcode, support)| {
+                (
+                    barcode,
+                    support.reads,
+                    if by_umi { support.umis } else { 0 },
+                )
+            })
             .collect();
-        rows.sort_unstable_by_key(|&(barcode, reads)| (std::cmp::Reverse(reads), barcode));
+        use std::cmp::Reverse;
+        rows.sort_unstable_by_key(|&(barcode, reads, umis)| {
+            (Reverse(umis), Reverse(reads), barcode)
+        });
+        rows.truncate(max_barcodes);
+        rows.into_iter()
+            .map(|(barcode, reads, _)| (barcode, reads))
+            .collect()
+    }
+
+    /// Select the shoulder farthest above the start-to-end chord on
+    /// a log-rank vs. log-read-support curve.
+    pub fn knee(self, min_reads: u64, max_barcodes: usize) -> Vec<(PackedUmi, u64)> {
+        let mut rows = self.ranked(min_reads, usize::MAX);
+        if rows.len() >= 3 {
+            let start = (rows[0].1 as f64).ln();
+            let end = (rows[rows.len() - 1].1 as f64).ln();
+            let slope = (end - start) / (rows.len() as f64).ln();
+            let mut best = 1e-12;
+            let mut cutoff = None;
+            for (index, &(_, support)) in rows.iter().enumerate() {
+                let chord = start + slope * ((index + 1) as f64).ln();
+                let offset = (support as f64).ln() - chord;
+                if offset > best {
+                    best = offset;
+                    cutoff = Some(support);
+                }
+            }
+            if let Some(support) = cutoff {
+                rows.truncate(rows.partition_point(|&(_, reads)| reads >= support));
+            }
+        }
         rows.truncate(max_barcodes);
         rows
     }

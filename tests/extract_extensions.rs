@@ -332,3 +332,71 @@ fn equal_posterior_ties_and_requires_real_qualities() {
     assert!(out.contains("CA\tAA\tcorrected\t1\t"));
     assert!(!call(&args, "CA\n").status.success());
 }
+
+fn ranked_fastq(observations: &[(&str, usize)]) -> String {
+    use std::fmt::Write as _;
+
+    let mut reads = String::new();
+    let mut ordinal = 0;
+    for &(barcode, copies) in observations {
+        for _ in 0..copies {
+            ordinal += 1;
+            writeln!(
+                reads,
+                "@r{ordinal}\n{barcode}\n+\n{}",
+                "I".repeat(barcode.len())
+            )
+            .unwrap();
+        }
+    }
+    reads
+}
+
+#[test]
+fn barcode_discovery_distinguishes_reads_from_distinct_umi_support() {
+    let input = ranked_fastq(&[("AAA", 10), ("CAA", 2), ("CCA", 1), ("CGA", 1)]);
+    let base = ["whitelist", "--bc-pattern", "CN", "--expected-cells", "1"];
+    let by_reads = call(&base, &input);
+    let by_umis = call(&[&base[..], &["--discovery", "top-umis"]].concat(), &input);
+    assert!(by_reads.status.success());
+    assert!(
+        by_umis.status.success(),
+        "{}",
+        String::from_utf8_lossy(&by_umis.stderr)
+    );
+    assert_eq!(by_reads.stdout, b"A\t10\n");
+    assert_eq!(by_umis.stdout, b"C\t4\n");
+    assert!(
+        !call(
+            &[
+                "whitelist",
+                "--bc-pattern",
+                "C",
+                "--discovery",
+                "top-umis",
+                "--expected-cells",
+                "1"
+            ],
+            &input
+        )
+        .status
+        .success()
+    );
+}
+
+#[test]
+fn barcode_knee_retains_the_high_read_support_plateau() {
+    let input = ranked_fastq(&[("AAA", 100), ("CAA", 100), ("GAA", 100), ("TAA", 1)]);
+    let args = ["whitelist", "--bc-pattern", "C", "--discovery", "knee"];
+    let result = call(&args, &input);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(result.stdout, b"A\t100\nC\t100\nG\t100\n");
+    let flat = ranked_fastq(&[("AAA", 2), ("CAA", 2), ("GAA", 2), ("TAA", 2)]);
+    let result = call(&args, &flat);
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"A\t2\nC\t2\nG\t2\nT\t2\n");
+}
