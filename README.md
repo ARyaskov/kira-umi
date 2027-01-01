@@ -63,5 +63,8 @@ positionally corresponding observations. They emit unaligned FASTQ.
 - [SAM tags and genomic coordinate conventions](docs/SAM_TAGS.md)
 - [KIRA ecosystem integration](docs/KIRA_INTEGRATION.md)
 - [Molecular QC and pipeline JSON](docs/MOLECULAR_QC.md)
+- [Read-level UMI-tools and fgbio comparisons](docs/DIFFERENTIAL.md)
+- [Alignment and KIRA pipeline fixtures](docs/ROUNDTRIP_VALIDATION.md)
+- [Matrix, correction, consensus and resource validation](docs/VALIDATION_ORACLES.md)
 - [Validation and performance](docs/ENGINEERING_REPORT.md)
 - [Build and release process](docs/RELEASING.md)

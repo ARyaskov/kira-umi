@@ -177,6 +177,7 @@ impl Report {
                     | "index1_in"
                     | "index2_in"
                     | "matrix_dir"
+                    | "umi_audit"
                     | "annotation"
                     | "feature_map"
                     | "whitelist"

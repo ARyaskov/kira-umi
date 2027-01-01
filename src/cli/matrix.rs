@@ -33,7 +33,7 @@ pub(super) struct MexOptions {
     feature_type: Option<String>,
     /// Headerless ID, name and feature type TSV in desired row order.
     #[arg(long)]
-    feature_map: Option<PathBuf>,
+    pub(super) feature_map: Option<PathBuf>,
     /// Compress MEX and cell metadata with gzip.
     #[arg(long)]
     gzip: bool,

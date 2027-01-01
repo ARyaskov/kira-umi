@@ -19,8 +19,15 @@ jobs:
           persist-credentials: false
       - run: rustup show
       - run: cargo build --locked
+      - name: Check scientific comparators and native validation fixtures
+        run: KIRA_UMI_VALIDATION_BIN="$PWD/target/debug/kira-umi" python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
       - run: python3 -m venv "$RUNNER_TEMP/umi-tools-reference"
-      - run: '"$RUNNER_TEMP/umi-tools-reference/bin/python" -m pip install umi_tools==1.1.6 pysam==0.24.1'
+      - name: Install pinned grouping references
+        run: |
+          python="$RUNNER_TEMP/umi-tools-reference/bin/python"
+          # UMI-tools 1.1.6 imports pkg_resources during setup. See docs/DIFFERENTIAL.md.
+          "$python" -m pip install setuptools==81.0.0
+          "$python" -m pip install --no-build-isolation umi_tools==1.1.6 pysam==0.24.1
       - run: '"$RUNNER_TEMP/umi-tools-reference/bin/python" scripts/differential_umi_tools.py target/debug/kira-umi'
       - name: Compare fixed-length UMI strategies with fgbio
         run: |

@@ -12,13 +12,25 @@ pub(super) fn same_cell(a: &FeatureContext, b: &FeatureContext) -> bool {
     a.sample == b.sample && a.library == b.library && a.cell == b.cell
 }
 
+/// Positions refer to the ordered contexts of the current cell only.
+pub(super) struct Assignment {
+    pub row: usize,
+    pub raw: PackedUmi,
+    pub corrected: Option<PackedUmi>,
+    pub reads: u64,
+}
+
 // Only strictly stronger neighbors can absorb an observation. Process
 // strongest first so that parent links always lead to a resolved root.
 fn collapse(
     hardware: Hardware,
     support: HashMap<PackedUmi, u64>,
+    mut record: impl FnMut(PackedUmi, PackedUmi, u64),
 ) -> Result<HashMap<PackedUmi, u64>> {
     if support.len() < 2 {
+        for (&umi, &reads) in &support {
+            record(umi, umi, reads);
+        }
         return Ok(support);
     }
     let mut keys: Vec<_> = support.keys().copied().collect();
@@ -36,6 +48,7 @@ fn collapse(
             .min()
             .map_or(umi, |j| roots[j]);
         roots.push(root);
+        record(umi, root, support[&umi]);
         *corrected.entry(root).or_default() += support[&umi];
     }
     Ok(corrected)
@@ -46,6 +59,7 @@ pub(super) fn resolve(
     cell: Cell,
     raw: bool,
     mut qc: Option<&mut super::Families>,
+    mut audit: Option<&mut Vec<Assignment>>,
 ) -> Result<Vec<(FeatureContext, MolecularCounts)>> {
     let mut rows = Vec::with_capacity(cell.len());
     let mut winners = HashMap::new();
@@ -55,7 +69,16 @@ pub(super) fn resolve(
         }
         let mut support = counter.into_support();
         if raw {
-            support = collapse(hardware, support)?;
+            support = collapse(hardware, support, |raw, root, reads| {
+                if let Some(entries) = audit.as_mut() {
+                    entries.push(Assignment {
+                        row: i,
+                        raw,
+                        corrected: Some(root),
+                        reads,
+                    });
+                }
+            })?;
         }
         let mut observed_reads = 0;
         for (umi, n) in support {
@@ -79,6 +102,17 @@ pub(super) fn resolve(
                 molecules: 0,
             },
         ));
+    }
+    if let Some(entries) = audit {
+        entries.sort_unstable_by_key(|a| (a.row, a.raw));
+        for entry in entries {
+            if entry
+                .corrected
+                .is_some_and(|umi| winners[&umi].1 != Some(entry.row))
+            {
+                entry.corrected = None;
+            }
+        }
     }
     for (n, owner) in winners.into_values() {
         if let Some(i) = owner {

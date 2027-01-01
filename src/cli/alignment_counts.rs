@@ -2,7 +2,7 @@ mod assignment;
 mod cell;
 mod spill;
 use std::{
-    io,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -19,7 +19,7 @@ use noodles_sam::alignment::record::data::field::Tag;
 use super::{
     Result,
     align::{mate_matches, parse_tag},
-    io::Destination,
+    io::{Destination, distinct_outputs},
     mapping::{FilterStats, MappingArgs},
     matrix::{MexOptions, MexWriter},
     qc::Families,
@@ -58,6 +58,9 @@ pub struct Count {
     method: Option<GroupingMethod>,
     #[arg(long)]
     edit_distance_threshold: Option<u8>,
+    /// Record raw-to-corrected assignments and rejected conflicts for validation.
+    #[arg(long)]
+    umi_audit: Option<PathBuf>,
     /// Require the molecule representative bit on Cell Ranger UB records.
     #[arg(long)]
     xf_representatives: bool,
@@ -143,6 +146,42 @@ impl Count {
                 GroupingMethod::Directional
             }),
             radius: self.edit_distance_threshold.unwrap_or(1),
+        };
+        let mut audit = if let Some(path) = self.umi_audit.clone() {
+            if !gex || tag == UB || path == Path::new("-") || path.is_dir() {
+                return Err(
+                    "--umi-audit requires a file and raw Cell Ranger profile input (UR or RX)"
+                        .into(),
+                );
+            }
+            for other in [
+                Some(&self.stdin),
+                Some(&self.stdout),
+                self.reference.as_ref(),
+                self.matrix_dir.as_ref(),
+                self.mex.feature_map.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                distinct_outputs(&path, other)?;
+            }
+            if let Some(reference) = &self.reference {
+                for suffix in [".fai", ".gzi"] {
+                    let mut index = reference.as_os_str().to_owned();
+                    index.push(suffix);
+                    distinct_outputs(&path, Path::new(&index))?;
+                }
+            }
+            let dest = Destination::new(path, false)?;
+            let mut writer = dest.writer()?;
+            writeln!(
+                writer,
+                "sample\tlibrary\tcell\tfeature\traw\tcorrected\treads"
+            )?;
+            Some((dest, writer))
+        } else {
+            None
         };
         let reference = self.reference.as_deref();
         let mut reader = if self.stdin == Path::new("-") {
@@ -263,9 +302,10 @@ impl Count {
             limit: self.memory_budget.unwrap_or(usize::MAX),
             threads: self.threads,
         };
+        let audit_writer = audit.as_mut().map(|(_, w)| w.as_mut() as &mut dyn Write);
         if let Some(dir) = self.matrix_dir {
             let mut mex = MexWriter::new(dir, self.mex)?;
-            plan.execute(store, &mut qc.families, |key, counts| {
+            plan.execute(store, &mut qc.families, audit_writer, |key, counts| {
                 mex.push(
                     [&key.sample, &key.library, &key.cell, &key.feature],
                     counts.molecules,
@@ -275,10 +315,15 @@ impl Count {
         } else {
             Destination::with_text(self.stdout, |writer| {
                 writeln!(writer, "{COUNT_HEADER}")?;
-                plan.execute(store, &mut qc.families, |key, counts| {
+                plan.execute(store, &mut qc.families, audit_writer, |key, counts| {
                     write_counts(writer, key, counts)
                 })
             })?;
+        }
+        if let Some((dest, mut writer)) = audit {
+            writer.flush()?;
+            drop(writer);
+            dest.commit()?;
         }
         stats.report(self.mapping);
         qc.filters = stats;
@@ -356,6 +401,7 @@ impl Plan {
         self,
         store: spill::Store,
         qc: &mut Option<Families>,
+        mut audit: Option<&mut dyn Write>,
         mut emit: impl FnMut(&FeatureContext, MolecularCounts) -> Result<()>,
     ) -> Result<()> {
         use rayon::prelude::*;
@@ -370,10 +416,18 @@ impl Plan {
         };
         let mut scratch = GroupingScratch::default();
         let enabled = qc.is_some();
+        let trace = audit.is_some();
         let solve = |scratch: &mut GroupingScratch, job: cell::Cell| -> Result<_> {
             let mut local = enabled.then(Families::default);
+            let mut assignments = Vec::new();
             let rows = if self.gex {
-                cell::resolve(self.hardware, job, self.raw, local.as_mut())?
+                cell::resolve(
+                    self.hardware,
+                    job,
+                    self.raw,
+                    local.as_mut(),
+                    trace.then_some(&mut assignments),
+                )?
             } else {
                 job.into_iter()
                     .map(|(key, counter)| {
@@ -387,7 +441,7 @@ impl Plan {
                     })
                     .collect::<Result<Vec<_>>>()?
             };
-            Ok((rows, local))
+            Ok((rows, local, assignments))
         };
         let mut flush = |jobs: &mut Vec<cell::Cell>| -> Result<()> {
             if jobs.is_empty() {
@@ -408,7 +462,21 @@ impl Plan {
                     .collect()
             };
             for result in results {
-                let (rows, local) = result?;
+                let (rows, local, assignments) = result?;
+                if let Some(w) = audit.as_mut() {
+                    for a in assignments {
+                        let k = &rows[a.row].0;
+                        write!(
+                            w,
+                            "{}\t{}\t{}\t{}\t{}\t",
+                            k.sample, k.library, k.cell, k.feature, a.raw
+                        )?;
+                        if let Some(root) = a.corrected {
+                            write!(w, "{root}")?;
+                        }
+                        writeln!(w, "\t{}", a.reads)?;
+                    }
+                }
                 if let (Some(q), Some(f)) = (qc.as_mut(), local) {
                     q.merge(f);
                 }
