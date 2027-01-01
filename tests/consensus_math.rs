@@ -52,3 +52,23 @@ fn simplex_matches_direct_probability_oracle_at_multiple_depths_and_qualities() 
         }
     }
 }
+
+#[test]
+fn shared_pre_umi_error_caps_deep_families_and_post_umi_error_changes_likelihoods() {
+    let options = ConsensusOptions {
+        min_reads: 1,
+        min_depth: 1,
+        max_quality: 93,
+        ..ConsensusOptions::default()
+    };
+    let mut simplex = SimplexConsensus::with_error_rates(options, Some(45), Some(40)).unwrap();
+    for _ in 0..100 {
+        simplex.observe(b"A", &[30]).unwrap();
+    }
+    let read = simplex.call().unwrap();
+    assert_eq!(read.bases, b"A");
+    assert_eq!(read.qualities, [45]);
+    let mut noisy = SimplexConsensus::with_error_rates(options, None, Some(2)).unwrap();
+    noisy.observe(b"A", &[40]).unwrap();
+    assert_eq!(noisy.call().unwrap().qualities, [2]);
+}

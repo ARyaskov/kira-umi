@@ -1,4 +1,5 @@
 mod align;
+mod aligned_consensus;
 mod alignment_counts;
 mod barcodes;
 mod consensus;
@@ -43,6 +44,8 @@ enum Command {
     Simplex(consensus::Consensus),
     /// Call consensus from both independently identified original strands.
     Duplex(consensus::Consensus),
+    /// Call reference-aligned consensus from SAM/BAM/CRAM molecular families.
+    AlignedConsensus(aligned_consensus::AlignedConsensus),
     /// Filter unaligned consensus FASTQ by base calls and quality.
     #[command(alias = "filter")]
     FilterConsensus(consensus::Filter),
@@ -68,6 +71,7 @@ impl Args {
             Command::CopyUmi(args) => args.run(),
             Command::Dedup(args) => args.run(hardware, align::Operation::Dedup),
             Command::Simplex(args) => args.run(false),
+            Command::AlignedConsensus(args) => args.run(),
             Command::Duplex(args) => args.run(true),
             Command::FilterConsensus(args) => args.run(),
             Command::CountTab(args) => args.run(hardware),

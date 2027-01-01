@@ -70,21 +70,37 @@ pub struct SimplexConsensus {
     options: ConsensusOptions,
     log_odds: [u64; 94],
     columns: Vec<Column>,
+    pre_umi_error: f64,
     reads: u64,
 }
 
 impl SimplexConsensus {
     pub fn new(options: ConsensusOptions) -> Result<Self, ConsensusError> {
+        Self::with_error_rates(options, None, None)
+    }
+
+    /// Accept optional Phred-scaled error rates before tagging and during
+    /// amplification. The pre-tagging error is shared across observations.
+    pub fn with_error_rates(
+        options: ConsensusOptions,
+        pre_umi_phred: Option<u8>,
+        post_umi_phred: Option<u8>,
+    ) -> Result<Self, ConsensusError> {
         if !(2..=MAX_PHRED).contains(&options.min_base_quality)
             || options.min_reads == 0
             || options.min_depth == 0
             || options.max_quality > MAX_PHRED
+            || [pre_umi_phred, post_umi_phred]
+                .into_iter()
+                .flatten()
+                .any(|q| !(2..=MAX_PHRED).contains(&q))
         {
             return Err(ConsensusError::InvalidOptions);
         }
         let mut log_odds = [0; 94];
+        let post_umi_error = post_umi_phred.map_or(0.0, error_probability);
         for quality in options.min_base_quality..=MAX_PHRED {
-            let error = 10f64.powf(-f64::from(quality) / 10.0);
+            let error = combine_error(error_probability(quality), post_umi_error);
             log_odds[usize::from(quality)] =
                 ((3.0 * (1.0 - error) / error).ln() * SCALE).round() as u64;
         }
@@ -92,6 +108,7 @@ impl SimplexConsensus {
             options,
             log_odds,
             columns: Vec::new(),
+            pre_umi_error: pre_umi_phred.map_or(0.0, error_probability),
             reads: 0,
         })
     }
@@ -160,14 +177,15 @@ impl SimplexConsensus {
             if column.depth < self.options.min_depth || maximum == column.weights[ranked[1]] {
                 read.bases.push(b'N');
                 read.qualities.push(0);
-                read.disagreements.push(0);
+                read.disagreements
+                    .push(column.depth - *column.support.iter().max().unwrap_or(&0));
                 continue;
             }
             let alternatives: f64 = ranked[1..]
                 .iter()
                 .map(|&index| (-((maximum - column.weights[index]) as f64) / SCALE).exp())
                 .sum();
-            let error = alternatives / (1.0 + alternatives);
+            let error = combine_error(alternatives / (1.0 + alternatives), self.pre_umi_error);
             let quality = (-10.0 * error.log10())
                 .round()
                 .min(f64::from(self.options.max_quality)) as u8;
@@ -228,8 +246,32 @@ pub fn duplex(
         } else {
             read.bases.push(b'N');
             read.qualities.push(0);
-            read.disagreements.push(0);
+            let first_errors = first.disagreements[position];
+            let second_errors = second.disagreements[position];
+            let errors = if BASES.contains(&a) && BASES.contains(&b) {
+                first_errors
+                    .checked_add(second.depth[position])
+                    .zip(second_errors.checked_add(first.depth[position]))
+                    .map(|(against_a, against_b)| against_a.min(against_b))
+            } else {
+                first_errors.checked_add(second_errors)
+            };
+            read.disagreements
+                .push(errors.ok_or(ConsensusError::Overflow)?);
         }
     }
     Ok(read)
+}
+
+fn error_probability(phred: u8) -> f64 {
+    10f64.powf(-f64::from(phred) / 10.0)
+}
+
+fn combine_error(first: f64, second: f64) -> f64 {
+    first + second - (4.0 / 3.0) * first * second
+}
+
+pub fn cap_shared_error(quality: u8, pre_umi_phred: u8) -> u8 {
+    let error = combine_error(error_probability(quality), error_probability(pre_umi_phred));
+    (-10.0 * error.log10()).round().min(f64::from(quality)) as u8
 }
