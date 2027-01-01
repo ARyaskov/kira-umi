@@ -8,7 +8,7 @@ use clap::{Args, ValueEnum};
 use kira_bam::{BamReader, io::Record};
 use kira_umi::{
     Hardware, PackedUmi,
-    alignment::{namespace, required_tag, string_tag},
+    alignment::{namespace_with_policy, required_tag, string_tag},
     counting::{FeatureContext, MoleculeCounter},
 };
 use noodles_sam::alignment::record::data::field::Tag;
@@ -38,6 +38,9 @@ pub struct Count {
     grouping: GroupingArgs,
     #[arg(long)]
     per_cell: bool,
+    /// Require RG, sample (SM) and library (LB) for each eligible template.
+    #[arg(long)]
+    strict_namespace: bool,
     #[arg(long, default_value = "CB", value_parser = parse_tag)]
     cell_tag: Tag,
     #[arg(long, default_value = "RX", value_parser = parse_tag)]
@@ -93,7 +96,7 @@ impl Count {
                 _ => return Err(format!("record {ordinal}: missing or ambiguous feature tag; use --ambiguous skip to exclude it").into()),
             };
             let rg = string_tag(&record, Tag::READ_GROUP)?;
-            let namespace = namespace(&header, rg)?;
+            let namespace = namespace_with_policy(&header, rg, self.strict_namespace)?;
             let sample = namespace_field(&namespace.sample, "sample")?;
             let library = namespace_field(&namespace.library, "library")?;
             let feature = field(feature, "feature")?;

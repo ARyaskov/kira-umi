@@ -22,6 +22,7 @@ pub struct FivePrimeEnd {
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Namespace {
     pub sample: Vec<u8>,
+    /// Encoded library key. See [`namespace`] for the escaping rules.
     pub library: Vec<u8>,
 }
 
@@ -33,6 +34,7 @@ pub enum AlignmentError {
     MissingTag(Tag),
     InvalidTag(Tag),
     UnknownReadGroup(Vec<u8>),
+    MissingMetadata(&'static str),
 }
 
 impl fmt::Display for AlignmentError {
@@ -47,6 +49,7 @@ impl fmt::Display for AlignmentError {
             Self::CoordinateOverflow => f.write_str("alignment coordinate exceeds i64"),
             Self::MissingTag(tag) => write!(f, "missing SAM tag {tag:?}"),
             Self::InvalidTag(tag) => write!(f, "expected a nonempty SAM string tag {tag:?}"),
+            Self::MissingMetadata(field) => write!(f, "strict namespace requires {field}"),
             Self::UnknownReadGroup(rg) => {
                 write!(f, "unknown read-group ID {:?}", String::from_utf8_lossy(rg))
             }
@@ -126,10 +129,38 @@ pub fn required_tag(record: &Record, tag: Tag) -> Result<&[u8], AlignmentError> 
     string_tag(record, tag)?.ok_or(AlignmentError::MissingTag(tag))
 }
 
-/// Use the header SM and LB fields where provided. An unspecified library
-/// falls back to the read-group ID so independent groups are kept apart.
+enum LibrarySource<'a> {
+    Explicit(&'a [u8]),
+    ReadGroup(&'a [u8]),
+}
+
+impl LibrarySource<'_> {
+    // Use one injective representation for the public key, disk partitions and TSV.
+    fn encode(self) -> Vec<u8> {
+        match self {
+            Self::Explicit(name) if name.starts_with(b"@") => [b"@".as_slice(), name].concat(),
+            Self::Explicit(name) => name.to_vec(),
+            Self::ReadGroup(id) => [b"@RG:".as_slice(), id].concat(),
+        }
+    }
+}
+
+/// Resolve SM and LB. A missing LB uses `@RG:<id>`. An explicit LB starting
+/// with `@` escapes that character by doubling it. Missing RG yields empty keys.
 pub fn namespace(header: &Header, read_group: Option<&[u8]>) -> Result<Namespace, AlignmentError> {
+    namespace_with_policy(header, read_group, false)
+}
+
+/// In strict mode, require RG on the record and both SM and LB in its header entry.
+pub fn namespace_with_policy(
+    header: &Header,
+    read_group: Option<&[u8]>,
+    strict: bool,
+) -> Result<Namespace, AlignmentError> {
     let Some(id) = read_group else {
+        if strict {
+            return Err(AlignmentError::MissingMetadata("RG"));
+        }
         return Ok(Namespace {
             sample: Vec::new(),
             library: Vec::new(),
@@ -142,9 +173,17 @@ pub fn namespace(header: &Header, read_group: Option<&[u8]>) -> Result<Namespace
     let fields = group.other_fields();
     let sample = fields
         .get(&tag::SAMPLE)
-        .map_or(Vec::new(), |value| value.to_vec());
-    let library = fields
-        .get(&tag::LIBRARY)
-        .map_or_else(|| id.to_vec(), |value| value.to_vec());
-    Ok(Namespace { sample, library })
+        .map_or(&[][..], |value| value.as_slice());
+    if strict && sample.is_empty() {
+        return Err(AlignmentError::MissingMetadata("SM"));
+    }
+    let library = match fields.get(&tag::LIBRARY).filter(|name| !name.is_empty()) {
+        Some(name) => LibrarySource::Explicit(name),
+        None if strict => return Err(AlignmentError::MissingMetadata("LB")),
+        None => LibrarySource::ReadGroup(id),
+    };
+    Ok(Namespace {
+        sample: sample.to_vec(),
+        library: library.encode(),
+    })
 }

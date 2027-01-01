@@ -7,7 +7,7 @@
 | CB | Corrected cell ID used for cell-aware clustering or counting |
 | BC, QT | Sample barcode and its qualities in uBAM |
 | OX | Optional destination for `copy-umi`; RX is the default |
-| RG | Resolves sample (SM) and library (LB). Missing LB falls back to RG |
+| RG | Resolves sample (SM) and library (LB). Missing LB falls back to a tagged RG key |
 | GX | Default externally resolved feature tag for alignment counting |
 | MI | Native molecular family identifier |
 
@@ -49,3 +49,16 @@ any orphaned companion quality tag (`QX` for `RX`, `BZ` for `OX`).
 removes the companion quality and the record's previous `MI` so the
 record can be grouped again. The other sequence and quality tag pair
 is preserved. The command appends an `@PG` record with the invocation.
+
+## Library identity
+
+`group`, `markdup`, `dedup` and `count` merge read groups sharing the
+same sample and explicit library. If LB is absent, the library key is
+`@RG:<id>`. An explicit LB starting with `@` gains one leading `@` to
+keep these keys distinct. This changes the library labels in counts
+and derived matrix barcodes for those two cases. Use the same encoding
+when preparing `count-tab` input for comparison.
+
+Without RG, records share the unnamed namespace. Missing sample and
+library keys appear as `*` in counts. Unknown RG IDs are errors.
+Use `--strict-namespace` to reject eligible templates missing RG, SM or LB.

@@ -9,7 +9,9 @@ use clap::Args;
 use kira_bam::{BamReader, BamWriter, io::Record, types::OutputFormat};
 use kira_umi::{
     Hardware, PackedUmi,
-    alignment::{FivePrimeEnd, Namespace, five_prime, namespace, required_tag, string_tag},
+    alignment::{
+        FivePrimeEnd, Namespace, five_prime, namespace_with_policy, required_tag, string_tag,
+    },
     grouping::{GroupingMethod, GroupingOptions, UmiCount, group},
 };
 use noodles_sam::{
@@ -41,6 +43,9 @@ pub struct Align {
     paired: bool,
     #[arg(long)]
     per_cell: bool,
+    /// Require RG, sample (SM) and library (LB) for each eligible template.
+    #[arg(long)]
+    strict_namespace: bool,
     #[arg(long, default_value = "CB", value_parser = parse_tag)]
     cell_tag: Tag,
     #[arg(long, default_value = "RX", value_parser = parse_tag)]
@@ -86,6 +91,7 @@ struct Template {
 struct AlignmentPolicy {
     paired: bool,
     min_mapq: u8,
+    strict_namespace: bool,
     cell_tag: Option<Tag>,
     umi_tag: Tag,
 }
@@ -107,6 +113,7 @@ impl Align {
         let policy = AlignmentPolicy {
             paired: self.paired,
             min_mapq: self.mapping_quality,
+            strict_namespace: self.strict_namespace,
             cell_tag: self.per_cell.then_some(self.cell_tag),
             umi_tag: self.umi_tag,
         };
@@ -250,13 +257,7 @@ fn collect_groups(
                 .into());
             }
         } else if usable(record, policy.min_mapq) {
-            let (key, template) = make_template(
-                header,
-                records,
-                [ordinal; 2],
-                policy.umi_tag,
-                policy.cell_tag,
-            )?;
+            let (key, template) = make_template(header, records, [ordinal; 2], policy)?;
             groups.entry(key).or_default().push(template);
         }
     }
@@ -273,13 +274,7 @@ fn collect_groups(
         if !mate_matches(one, two) || !mate_matches(two, one) {
             return Err(format!("inconsistent mate metadata for {name}").into());
         }
-        let (key, template) = make_template(
-            header,
-            records,
-            [first, second],
-            policy.umi_tag,
-            policy.cell_tag,
-        )?;
+        let (key, template) = make_template(header, records, [first, second], policy)?;
         groups.entry(key).or_default().push(template);
     }
     Ok(groups)
@@ -492,9 +487,14 @@ fn make_template(
     header: &Header,
     records: &[Record],
     ids: [usize; 2],
-    umi_tag: Tag,
-    cell_tag: Option<Tag>,
+    policy: AlignmentPolicy,
 ) -> Result<(Context, Template)> {
+    let AlignmentPolicy {
+        umi_tag,
+        cell_tag,
+        strict_namespace,
+        ..
+    } = policy;
     let [first, second] = ids;
     let one = &records[first];
     let rg = string_tag(one, Tag::READ_GROUP)?;
@@ -528,7 +528,7 @@ fn make_template(
     }
     Ok((
         Context {
-            namespace: namespace(header, rg)?,
+            namespace: namespace_with_policy(header, rg, strict_namespace)?,
             cell: cell.to_vec(),
             ends,
         },

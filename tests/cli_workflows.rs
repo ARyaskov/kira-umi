@@ -405,3 +405,78 @@ fn cram_round_trip_preserves_family_and_alignment_information() {
     assert!(rows[0].contains("\tRX:Z:AAA"));
     assert!(!family_id(rows[0]).is_empty());
 }
+
+#[test]
+fn fallback_read_groups_never_alias_explicit_libraries() {
+    let sam = concat!(
+        "@SQ\tSN:chr1\tLN:100\n",
+        "@RG\tID:lane1\tSM:S\tLB:libA\n",
+        "@RG\tID:lane2\tSM:S\tLB:libA\n",
+        "@RG\tID:libA\tSM:S\n",
+        "@RG\tID:literal\tSM:S\tLB:@RG:libA\n",
+        "a\t0\tchr1\t10\t60\t1M\t*\t0\t0\tA\tI\tRX:Z:AAA\tGX:Z:g\tRG:Z:lane1\n",
+        "b\t0\tchr1\t10\t60\t1M\t*\t0\t0\tA\tH\tRX:Z:AAA\tGX:Z:g\tRG:Z:lane2\n",
+        "c\t0\tchr1\t10\t60\t1M\t*\t0\t0\tA\tH\tRX:Z:AAA\tGX:Z:g\tRG:Z:libA\n",
+        "d\t0\tchr1\t10\t60\t1M\t*\t0\t0\tA\tH\tRX:Z:AAA\tGX:Z:g\tRG:Z:literal\n",
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("out.sam");
+    for mode in ["group", "markdup", "dedup"] {
+        for extra in [&[][..], &["--partitions", "3"]] {
+            let mut args = vec![mode, "--stdout", path(&output)];
+            args.extend_from_slice(extra);
+            successful(call(&args, sam));
+            let text = fs::read_to_string(&output).unwrap();
+            let rows: Vec<_> = text.lines().filter(|s| !s.starts_with('@')).collect();
+            if mode == "dedup" {
+                assert_eq!(
+                    rows.iter().map(|s| s.as_bytes()[0]).collect::<Vec<_>>(),
+                    b"acd"
+                );
+            } else {
+                assert_eq!(rows.len(), 4);
+                assert_eq!(family_id(rows[0]), family_id(rows[1]));
+                assert_eq!(
+                    rows[1].split('\t').nth(1),
+                    Some(if mode == "markdup" { "1024" } else { "0" })
+                );
+            }
+            let ids: std::collections::HashSet<_> = rows.iter().map(|s| family_id(s)).collect();
+            assert_eq!(ids.len(), 3, "{mode} {extra:?}");
+        }
+    }
+    let counts = successful(call(&["count"], sam));
+    assert_eq!(
+        counts.lines().skip(1).collect::<Vec<_>>(),
+        [
+            "S\t@@RG:libA\t\tg\t1\t1\t1",
+            "S\t@RG:libA\t\tg\t1\t1\t1",
+            "S\tlibA\t\tg\t1\t2\t2",
+        ]
+    );
+}
+
+#[test]
+fn strict_namespace_requires_all_three_metadata_fields() {
+    for (header, tag, missing) in [
+        ("", "", "RG"),
+        ("@RG\tID:r\tLB:L\n", "\tRG:Z:r", "SM"),
+        ("@RG\tID:r\tSM:S\n", "\tRG:Z:r", "LB"),
+        ("@RG\tID:r\tSM:S\tLB:L\n", "\tRG:Z:r", ""),
+    ] {
+        let input = format!(
+            "@SQ\tSN:chr1\tLN:100\n{header}a\t0\tchr1\t10\t60\t1M\t*\t0\t0\tA\tI\tRX:Z:AAA\tGX:Z:g{tag}\n"
+        );
+        for args in [
+            &["count", "--strict-namespace"][..],
+            &["group", "--strict-namespace", "--partitions", "2"],
+        ] {
+            let result = call(args, &input);
+            let error = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(result.status.success(), missing.is_empty(), "{error}");
+            if !missing.is_empty() {
+                assert!(error.contains(&format!("requires {missing}")), "{error}");
+            }
+        }
+    }
+}
