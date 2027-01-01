@@ -38,3 +38,26 @@ It keeps all barcodes at or above the selected read count. An explicit
 point above the chord, or fewer than three candidates retains all
 candidates. These are barcode ranking methods. Cell calling with an
 ambient RNA model requires a feature matrix.
+
+## Barcode-only mates and index reads
+
+For an R1 made entirely of a 16-base cell barcode and a 12-base
+UMI, emit only the R2 template.
+
+```sh
+kira-umi extract --stdin reads_R1.fq.gz --read2-in reads_R2.fq.gz \
+  --read-structure 16C12M --barcode-only r1 --stdout template.fq.gz
+```
+
+`--barcode-only r2` selects the opposite direction. Both accept
+`--interleaved`. The output uses the single-end route and omits
+`--read2-out`. With `--format ubam` it emits an unpaired unmapped record
+with raw barcode tags and original barcode qualities.
+
+Add synchronized indexes with `--index1-in`, `--index1-structure`,
+`--index2-in` and `--index2-structure`. A structure such as `8B`
+extracts eight sample-index bases. Use `S` for bases to discard.
+Barcode segments and their qualities concatenate in R1, R2,
+I1, I2 order. Index and barcode-only structures consume every base
+without retaining a template. Index IDs and record counts must match
+the biological FASTQ inputs.

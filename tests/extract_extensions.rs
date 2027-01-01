@@ -400,3 +400,130 @@ fn barcode_knee_retains_the_high_read_support_plateau() {
     assert!(result.status.success());
     assert_eq!(result.stdout, b"A\t2\nC\t2\nG\t2\nT\t2\n");
 }
+
+#[test]
+fn barcode_only_mate_and_indexes_are_consumed_without_emitting_empty_records() {
+    use kira_bam::{BamReader, io::Record};
+    use noodles_sam::alignment::record::data::field::Tag;
+    use noodles_sam::alignment::record_buf::data::field::Value;
+
+    let temp = tempfile::tempdir().unwrap();
+    let r2 = temp.path().join("r2.fq");
+    let i1 = temp.path().join("i1.fq");
+    let i2 = temp.path().join("i2.fq");
+    let ubam = temp.path().join("single.bam");
+    std::fs::write(&r2, "@q/2\nTGCA\n+\nHHHH\n").unwrap();
+    std::fs::write(&i1, "@q\nAC\n+\n45\n").unwrap();
+    std::fs::write(&i2, "@q\nGT\n+\n67\n").unwrap();
+    let r1 = "@q/1\nACGT\n+\n1234\n";
+    let args = [
+        "extract",
+        "--read2-in",
+        r2.to_str().unwrap(),
+        "--barcode-only",
+        "r1",
+        "--read-structure",
+        "2C2M",
+        "--index1-in",
+        i1.to_str().unwrap(),
+        "--index1-structure",
+        "2B",
+        "--index2-in",
+        i2.to_str().unwrap(),
+        "--index2-structure",
+        "2B",
+    ];
+    let fastq = call(&args, r1);
+    assert!(
+        fastq.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fastq.stderr)
+    );
+    assert_eq!(fastq.stdout, b"@q_ACGT_AC_GT/2\nTGCA\n+\nHHHH\n");
+
+    let bam = call(
+        &[
+            &args[..],
+            &["--format", "ubam", "--stdout", ubam.to_str().unwrap()],
+        ]
+        .concat(),
+        r1,
+    );
+    assert!(
+        bam.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bam.stderr)
+    );
+    let mut reader = BamReader::open(&ubam).unwrap();
+    let mut record = Record::default();
+    assert!(reader.read_record_buf(&mut record).unwrap());
+    assert!(record.flags().is_unmapped());
+    assert!(!record.flags().is_segmented());
+    assert_eq!(record.sequence().as_ref(), b"TGCA");
+    for (tag, expected) in [
+        (Tag::CELL_BARCODE_SEQUENCE, b"AC".as_slice()),
+        (Tag::CELL_BARCODE_QUALITY_SCORES, b"12"),
+        (Tag::UMI_SEQUENCE, b"GT"),
+        (Tag::UMI_QUALITY_SCORES, b"34"),
+        (Tag::SAMPLE_BARCODE_SEQUENCE, b"ACGT"),
+        (Tag::SAMPLE_BARCODE_QUALITY_SCORES, b"4567"),
+    ] {
+        assert_eq!(
+            record.data().get(&tag),
+            Some(&Value::String(expected.into()))
+        );
+    }
+    assert!(!reader.read_record_buf(&mut record).unwrap());
+}
+
+#[test]
+fn index_ids_and_eof_are_validated_before_publishing_output() {
+    let temp = tempfile::tempdir().unwrap();
+    let index = temp.path().join("index.fq");
+    let out = temp.path().join("out.fq");
+    std::fs::write(&out, "previous").unwrap();
+    let args = [
+        "extract",
+        "--bc-pattern",
+        "N",
+        "--stdout",
+        out.to_str().unwrap(),
+        "--index1-in",
+        index.to_str().unwrap(),
+        "--index1-structure",
+        "1B",
+    ];
+    for (content, reason) in [
+        ("@wrong\nA\n+\nI\n", "does not match"),
+        ("", "ended before"),
+        ("@q\nA\n+\nI\n@extra\nA\n+\nI\n", "records after"),
+    ] {
+        std::fs::write(&index, content).unwrap();
+        let result = call(&args, "@q\nACT\n+\nIII\n");
+        assert!(!result.status.success());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(reason), "{stderr}");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "previous");
+    }
+}
+
+#[test]
+fn interleaved_barcode_only_second_mate_keeps_the_first_template() {
+    let result = call(
+        &[
+            "extract",
+            "--interleaved",
+            "--barcode-only",
+            "r2",
+            "--read-structure2",
+            "2C2M",
+        ],
+        "@q/1\nTC\n+\nIJ\n@q/2\nACGT\n+\nIIII\n",
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(result.stdout, b"@q_AC_GT/1\nTC\n+\nIJ\n");
+}

@@ -82,6 +82,12 @@ enum ExtractFormat {
     Ubam,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq, ValueEnum)]
+enum BarcodeOnly {
+    R1,
+    R2,
+}
+
 #[derive(Args)]
 pub struct Extract {
     #[arg(long, default_value = "-")]
@@ -109,6 +115,19 @@ pub struct Extract {
     bc_pattern2: Option<String>,
     #[arg(long)]
     read_structure2: Option<ReadStructure>,
+    /// Extract barcodes from this mate and emit the other mate as single-end.
+    #[arg(long, value_enum)]
+    barcode_only: Option<BarcodeOnly>,
+    /// Synchronized index FASTQ for I1.
+    #[arg(long, requires = "index1_structure")]
+    index1_in: Option<PathBuf>,
+    #[arg(long, requires = "index1_in")]
+    index1_structure: Option<ReadStructure>,
+    /// Synchronized index FASTQ for I2.
+    #[arg(long, requires = "index2_structure")]
+    index2_in: Option<PathBuf>,
+    #[arg(long, requires = "index2_in")]
+    index2_structure: Option<ReadStructure>,
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=93))]
     min_umi_quality: u8,
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=93))]
@@ -117,8 +136,19 @@ pub struct Extract {
 
 impl Extract {
     pub fn run(self) -> Result<()> {
+        let paired = self.read2_in.is_some() || self.interleaved;
+        if self.barcode_only.is_some() && !paired {
+            return Err("--barcode-only requires paired or interleaved input".into());
+        }
+        if self.barcode_only.is_some() && self.read2_out.is_some() {
+            return Err("--barcode-only writes single-end output to --stdout".into());
+        }
         let bam_header = match self.format {
-            ExtractFormat::Fastq if self.read2_in.is_some() && self.read2_out.is_none() => {
+            ExtractFormat::Fastq
+                if self.read2_in.is_some()
+                    && self.read2_out.is_none()
+                    && self.barcode_only.is_none() =>
+            {
                 return Err("--read2-in requires --read2-out for FASTQ output".into());
             }
             ExtractFormat::Fastq if self.read_group.is_some() => {
@@ -144,17 +174,47 @@ impl Extract {
             Some(pattern) => Some(method.parse(&pattern, prime)?),
             None => self.read_structure2,
         };
-        if first.is_none() && second.is_none() {
-            return Err("specify --bc-pattern or --read-structure for at least one read".into());
+        let structures = [
+            first.as_ref(),
+            second.as_ref(),
+            self.index1_structure.as_ref(),
+            self.index2_structure.as_ref(),
+        ];
+        if structures.iter().all(Option::is_none) {
+            return Err(
+                "specify a barcode pattern or read structure for at least one input".into(),
+            );
         }
+        if matches!(self.barcode_only, Some(BarcodeOnly::R1)) && first.is_none()
+            || matches!(self.barcode_only, Some(BarcodeOnly::R2)) && second.is_none()
+        {
+            return Err("--barcode-only requires a structure for the designated mate".into());
+        }
+        let emit = [
+            self.barcode_only != Some(BarcodeOnly::R1),
+            paired && self.barcode_only != Some(BarcodeOnly::R2),
+        ];
         if second.is_some() && self.read2_in.is_none() && !self.interleaved {
             return Err("a read-two pattern requires paired or interleaved input".into());
         }
         if let Some(path) = &self.read2_out {
             distinct_outputs(&self.stdout, path)?;
         }
-        if self.read2_in.as_deref() == Some(Path::new("-")) && self.stdin == Path::new("-") {
-            return Err("use --interleaved for a single paired input stream".into());
+        if [
+            Some(self.stdin.as_path()),
+            self.read2_in.as_deref(),
+            self.index1_in.as_deref(),
+            self.index2_in.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|path| *path == Path::new("-"))
+        .count()
+            > 1
+        {
+            return Err(
+                "only one input may use stdin. Use --interleaved for a paired input stream".into(),
+            );
         }
         let mut source = match self.read2_in {
             Some(ref path) => Reads::Split(Box::new(
@@ -165,6 +225,8 @@ impl Extract {
             ),
             None => Reads::Single(reader(&self.stdin)?),
         };
+        let mut index1 = self.index1_in.as_deref().map(reader).transpose()?;
+        let mut index2 = self.index2_in.as_deref().map(reader).transpose()?;
         let mut output1 = Output::open(self.stdout, bam_header, self.read_group)?;
         let mut output2 = self
             .read2_out
@@ -173,12 +235,17 @@ impl Extract {
         let mut extraction = Extraction::default();
         let mut low_quality = 0u64;
         let mut unmatched = 0u64;
-        while let Some((one, two)) = source.next()? {
+        loop {
+            let (one, two) = source
+                .next()?
+                .map_or((None, None), |(one, two)| (Some(one), two));
+            let i1 = index_record(index1.as_mut(), one, "I1")?;
+            let i2 = index_record(index2.as_mut(), one, "I2")?;
+            let Some(one) = one else { break };
             match extraction.prepare(
-                one,
-                two,
-                first.as_ref(),
-                second.as_ref(),
+                [Some(one), two, i1, i2],
+                structures,
+                emit,
                 self.min_umi_quality,
                 self.min_cell_quality,
             )? {
@@ -192,18 +259,22 @@ impl Extract {
                     continue;
                 }
             }
-            output1.write(
-                &mut extraction,
-                one,
-                first.as_ref().map(|_| false),
-                two.map(|_| false),
-            )?;
-            if let Some(two) = two {
+            if emit[0] {
+                output1.write(
+                    &mut extraction,
+                    one,
+                    first.as_ref().map(|_| 0),
+                    emit[1].then_some(false),
+                )?;
+            }
+            if emit[1]
+                && let Some(two) = two
+            {
                 output2.as_mut().unwrap_or(&mut output1).write(
                     &mut extraction,
                     two,
-                    second.as_ref().map(|_| true),
-                    Some(true),
+                    second.as_ref().map(|_| 1),
+                    emit[0].then_some(true),
                 )?;
             }
         }
@@ -229,6 +300,33 @@ pub(super) fn reader(path: &Path) -> Result<FastqReader> {
     } else {
         FastqReader::from_path_auto(path)?
     })
+}
+
+fn index_record<'a>(
+    reader: Option<&'a mut FastqReader>,
+    template: Option<FastqRecord<'_>>,
+    label: &str,
+) -> Result<Option<FastqRecord<'a>>> {
+    let Some(reader) = reader else {
+        return Ok(None);
+    };
+    match (template, reader.next()?) {
+        (Some(template), Some(index))
+            if kira_fastq::canonical_read_id(template.id())
+                == kira_fastq::canonical_read_id(index.id()) =>
+        {
+            Ok(Some(index))
+        }
+        (Some(template), Some(index)) => Err(format!(
+            "{label} read ID {:?} does not match template {:?}",
+            String::from_utf8_lossy(index.id()),
+            String::from_utf8_lossy(template.id())
+        )
+        .into()),
+        (Some(_), None) => Err(format!("{label} ended before the template input").into()),
+        (None, Some(_)) => Err(format!("{label} contains records after the template input").into()),
+        (None, None) => Ok(None),
+    }
 }
 
 enum Reads {
@@ -286,7 +384,7 @@ impl Output {
         &mut self,
         extraction: &mut Extraction,
         original: FastqRecord<'_>,
-        trimmed: Option<bool>,
+        trimmed: Option<usize>,
         second_mate: Option<bool>,
     ) -> Result<()> {
         match &mut self.writer {
@@ -324,7 +422,7 @@ impl UnmappedWriter {
         &mut self,
         extraction: &Extraction,
         original: FastqRecord<'_>,
-        trimmed: Option<bool>,
+        trimmed: Option<usize>,
         second_mate: Option<bool>,
     ) -> Result<()> {
         let id = match second_mate {
@@ -378,38 +476,9 @@ impl UnmappedWriter {
         if let Some(group) = &self.read_group {
             data.insert(Tag::READ_GROUP, Value::String(group.as_bytes().into()));
         }
-        for (base_tag, quality_tag, bases, qualities) in [
-            (
-                Tag::UMI_SEQUENCE,
-                Tag::UMI_QUALITY_SCORES,
-                &extraction.umi,
-                [
-                    &extraction.first.umi_quality,
-                    &extraction.second.umi_quality,
-                ],
-            ),
-            (
-                Tag::CELL_BARCODE_SEQUENCE,
-                Tag::CELL_BARCODE_QUALITY_SCORES,
-                &extraction.cell,
-                [
-                    &extraction.first.cell_quality,
-                    &extraction.second.cell_quality,
-                ],
-            ),
-            (
-                Tag::SAMPLE_BARCODE_SEQUENCE,
-                Tag::SAMPLE_BARCODE_QUALITY_SCORES,
-                &extraction.sample,
-                [
-                    &extraction.first.sample_quality,
-                    &extraction.second.sample_quality,
-                ],
-            ),
-        ] {
+        for (base_tag, quality_tag, bases, qualities) in extraction.raw_tags() {
             if !bases.is_empty() {
-                let qualities = qualities.into_iter().flatten().copied().collect::<Vec<_>>();
-                data.insert(base_tag, Value::String(bases.as_slice().into()));
+                data.insert(base_tag, Value::String(bases.into()));
                 data.insert(quality_tag, Value::String(qualities.into()));
             }
         }
@@ -473,54 +542,67 @@ fn report_unmatched(unmatched: u64) {
 
 #[derive(Default)]
 struct Extraction {
-    first: ExtractedRead,
-    second: ExtractedRead,
+    parts: [ExtractedRead; 4],
     umi: Vec<u8>,
+    umi_quality: Vec<u8>,
     cell: Vec<u8>,
+    cell_quality: Vec<u8>,
     sample: Vec<u8>,
+    sample_quality: Vec<u8>,
     header: Vec<u8>,
 }
 
 impl Extraction {
     fn prepare(
         &mut self,
-        one: FastqRecord<'_>,
-        two: Option<FastqRecord<'_>>,
-        first: Option<&ReadStructure>,
-        second: Option<&ReadStructure>,
+        reads: [Option<FastqRecord<'_>>; 4],
+        structures: [Option<&ReadStructure>; 4],
+        emit: [bool; 2],
         min_umi: u8,
         min_cell: u8,
     ) -> Result<Selection> {
-        for (part, read, extracted) in [
-            (first, Some(one), &mut self.first),
-            (second, two, &mut self.second),
+        for buffer in [
+            &mut self.umi,
+            &mut self.umi_quality,
+            &mut self.cell,
+            &mut self.cell_quality,
+            &mut self.sample,
+            &mut self.sample_quality,
         ] {
-            if let (Some(structure), Some(read)) = (part, read) {
-                match structure.extract_into(read.seq(), read.qual(), extracted) {
-                    Ok(()) => {}
-                    Err(BarcodeError::RegexNoMatch) => return Ok(Selection::Unmatched),
-                    Err(error) => return Err(error.into()),
-                }
+            buffer.clear();
+        }
+        for ((read, structure), part) in reads.into_iter().zip(structures).zip(&mut self.parts) {
+            let (Some(read), Some(structure)) = (read, structure) else {
+                continue;
+            };
+            match structure.extract_into(read.seq(), read.qual(), part) {
+                Ok(()) => {}
+                Err(BarcodeError::RegexNoMatch) => return Ok(Selection::Unmatched),
+                Err(error) => return Err(error.into()),
             }
         }
-        self.umi.clear();
-        self.cell.clear();
-        self.sample.clear();
-        for trimmed in [first.map(|_| &self.first), second.map(|_| &self.second)]
-            .into_iter()
-            .flatten()
-        {
-            if trimmed.template.is_empty() {
-                return Err("read structure leaves an empty FASTQ template".into());
+        for (index, (structure, part)) in structures.into_iter().zip(&self.parts).enumerate() {
+            if structure.is_none() {
+                continue;
             }
-            if trimmed.umi_quality.iter().any(|q| *q < min_umi + 33)
-                || trimmed.cell_quality.iter().any(|q| *q < min_cell + 33)
+            if emit.get(index).copied().unwrap_or(false) {
+                if part.template.is_empty() {
+                    return Err("read structure leaves an empty FASTQ template".into());
+                }
+            } else if !part.template.is_empty() {
+                return Err("barcode-only and index structures must consume every base without retaining template sequence".into());
+            }
+            if part.umi_quality.iter().any(|q| *q < min_umi + 33)
+                || part.cell_quality.iter().any(|q| *q < min_cell + 33)
             {
                 return Ok(Selection::LowQuality);
             }
-            self.umi.extend_from_slice(&trimmed.umi);
-            self.cell.extend_from_slice(&trimmed.cell);
-            self.sample.extend_from_slice(&trimmed.sample);
+            self.umi.extend_from_slice(&part.umi);
+            self.umi_quality.extend_from_slice(&part.umi_quality);
+            self.cell.extend_from_slice(&part.cell);
+            self.cell_quality.extend_from_slice(&part.cell_quality);
+            self.sample.extend_from_slice(&part.sample);
+            self.sample_quality.extend_from_slice(&part.sample_quality);
         }
         PackedUmi::encode(&self.umi)?;
         for barcode in [&self.cell, &self.sample] {
@@ -531,10 +613,33 @@ impl Extraction {
         Ok(Selection::Keep)
     }
 
+    fn raw_tags(&self) -> [(Tag, Tag, &[u8], &[u8]); 3] {
+        [
+            (
+                Tag::UMI_SEQUENCE,
+                Tag::UMI_QUALITY_SCORES,
+                &self.umi,
+                &self.umi_quality,
+            ),
+            (
+                Tag::CELL_BARCODE_SEQUENCE,
+                Tag::CELL_BARCODE_QUALITY_SCORES,
+                &self.cell,
+                &self.cell_quality,
+            ),
+            (
+                Tag::SAMPLE_BARCODE_SEQUENCE,
+                Tag::SAMPLE_BARCODE_QUALITY_SCORES,
+                &self.sample,
+                &self.sample_quality,
+            ),
+        ]
+    }
+
     fn record<'a>(
         &'a mut self,
         original: FastqRecord<'a>,
-        trimmed: Option<bool>,
+        trimmed: Option<usize>,
     ) -> FastqRecord<'a> {
         let id = original.id();
         let canonical = kira_fastq::canonical_read_id(id);
@@ -563,11 +668,13 @@ impl Extraction {
     fn template<'a>(
         &'a self,
         original: FastqRecord<'a>,
-        trimmed: Option<bool>,
+        trimmed: Option<usize>,
     ) -> (&'a [u8], &'a [u8]) {
         match trimmed {
-            Some(false) => (&self.first.template, &self.first.template_quality),
-            Some(true) => (&self.second.template, &self.second.template_quality),
+            Some(index) => (
+                &self.parts[index].template,
+                &self.parts[index].template_quality,
+            ),
             None => (original.seq(), original.qual()),
         }
     }

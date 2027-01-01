@@ -23,8 +23,8 @@ pub struct Args {
 #[derive(Subcommand)]
 enum Command {
     /// Extract molecular and cellular barcodes from FASTQ.
-    Extract(barcodes::Extract),
-    /// Rank observed cell barcodes by read support.
+    Extract(Box<barcodes::Extract>),
+    /// Discover cell barcodes by read rank, distinct UMIs or knee.
     Whitelist(barcodes::Whitelist),
     /// Correct observed barcodes against a fixed whitelist.
     Correct(barcodes::Correct),
