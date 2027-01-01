@@ -100,6 +100,24 @@ impl From<SequenceError> for GroupingError {
 /// Group distinct pre-aggregated identifiers from one sample/library/cell/locus
 /// or feature context. Ties are ordered by DNA sequence. Percentile filtering
 /// may omit identifiers. All other methods assign each identifier exactly once.
+///
+/// # Inspect a directional family
+///
+/// Two raw identifiers from the same PBMC cell and gene in the crate example
+/// form one family. The more abundant identifier represents that family.
+///
+/// ```
+/// use kira_umi::{Hardware, PackedUmi, grouping::{group, GroupingOptions, UmiCount}};
+///
+/// let major = PackedUmi::encode(b"TGAATCAGAGGC")?;
+/// let minor = PackedUmi::encode(b"TGAATCATAGGC")?;
+/// let input = [UmiCount { umi: minor, count: 1 }, UmiCount { umi: major, count: 2 }];
+/// let families = group(Hardware::detect()?, &input, GroupingOptions::default())?;
+/// assert_eq!(families.len(), 1);
+/// assert_eq!(families[0].representative, major);
+/// assert_eq!(families[0].members.len(), 2);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn group(
     hardware: Hardware,
     counts: &[UmiCount],
