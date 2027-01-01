@@ -33,7 +33,8 @@ empirical error rates. The original TSV commands retain their default
 likelihood model.
 
 The output has one alignment per called family and is unsorted. It keeps
-MI and a consistent CB. Original RG is retained when all members agree.
+MI and a consistent CB. Original RG is retained when all members agree. If a family spans read
+groups with the same library, a consensus RG preserves sample and library.
 BAM/SAM/CRAM output is selected by filename, with BAM on stdout. The
 output flags describe a merged, unpaired observation in reference
 orientation. Use the strand metrics for original-strand evidence.

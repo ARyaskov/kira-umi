@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, io, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::PathBuf,
+};
 
 use clap::Args;
 use kira_bam::{
@@ -98,7 +102,7 @@ struct Family {
     reference: Option<usize>,
     min_mapq: Option<u8>,
     initialized: bool,
-    rg: Option<Vec<u8>>,
+    read_groups: BTreeSet<Vec<u8>>,
     namespace: Option<kira_umi::alignment::Namespace>,
     cell: Option<Vec<u8>>,
 }
@@ -197,6 +201,14 @@ impl Caller {
 
 impl AlignedConsensus {
     pub fn run(self) -> Result<()> {
+        self.call_and_write(false)
+    }
+
+    pub(super) fn run_sorted(self) -> Result<()> {
+        self.call_and_write(true)
+    }
+
+    fn call_and_write(self, sort: bool) -> Result<()> {
         let settings = ConsensusOptions {
             min_reads: 1,
             min_depth: self.min_depth,
@@ -270,17 +282,16 @@ impl AlignedConsensus {
                     )
                     .into());
                 }
-                if family.rg.as_deref() != rg {
-                    family.rg = None;
-                }
                 family.min_mapq = family.min_mapq.zip(mapq).map(|(a, b)| a.min(b));
             } else {
                 family.initialized = true;
                 family.reference = Some(contig);
-                family.rg = rg.map(<[u8]>::to_vec);
                 family.namespace = Some(current_namespace);
                 family.cell = cell.map(<[u8]>::to_vec);
                 family.min_mapq = mapq;
+            }
+            if let Some(rg) = rg {
+                family.read_groups.insert(rg.to_vec());
             }
             let key = (rg.map(<[u8]>::to_vec), name.to_vec());
             let (owner, owner_strand) = assignments
@@ -329,19 +340,31 @@ impl AlignedConsensus {
         pg.name = "kira-umi".into();
         pg.version = env!("CARGO_PKG_VERSION").into();
         append_pg(&mut header, &pg).map_err(io::Error::other)?;
-        let mut writer =
-            BamWriter::from_writer_with_reference(destination.writer()?, header, format, reference)
-                .map_err(io::Error::other)?;
-        writer.write_header().map_err(io::Error::other)?;
+        let mut called_records = Vec::new();
+        let mut merged_groups = BTreeMap::new();
         for (index, (id, family)) in families.into_iter().enumerate() {
             if (family.strands[0].len() as u64) < self.min_reads
                 || (self.duplex && (family.strands[1].len() as u64) < self.min_reads)
             {
                 continue;
             }
-            if let Some(record) = call_family(&mut caller, family, id, index, self.duplex)? {
-                writer.write_record_buf(&record).map_err(io::Error::other)?;
+            let rg = consensus_read_group(&family, &mut header, &mut merged_groups)?;
+            if let Some(mut record) = call_family(&mut caller, family, id, index, self.duplex)? {
+                if let Some(rg) = rg {
+                    record.data_mut().insert(RG, Value::String(rg.into()));
+                }
+                called_records.push(record);
             }
+        }
+        if sort {
+            super::molecular_bam::coordinate_sort(&mut header, &mut called_records);
+        }
+        let mut writer =
+            BamWriter::from_writer_with_reference(destination.writer()?, header, format, reference)
+                .map_err(io::Error::other)?;
+        writer.write_header().map_err(io::Error::other)?;
+        for record in called_records {
+            writer.write_record_buf(&record).map_err(io::Error::other)?;
         }
         writer.finish().map_err(io::Error::other)?;
         destination.commit()?;
@@ -649,9 +672,6 @@ fn call_family(
     *record.cigar_mut() = sequence.cigar.into();
     let tags = record.data_mut();
     tags.insert(MI, Value::String(id.into()));
-    if let Some(rg) = family.rg {
-        tags.insert(RG, Value::String(rg.into()));
-    }
     if let Some(cell) = family.cell {
         tags.insert(CB, Value::String(cell.into()));
     }
@@ -714,4 +734,44 @@ fn add_insertion(
         sequence.push(caller, Kind::Insertion, a, b);
     }
     Ok(())
+}
+
+fn consensus_read_group(
+    family: &Family,
+    header: &mut noodles_sam::Header,
+    cache: &mut BTreeMap<kira_umi::alignment::Namespace, Vec<u8>>,
+) -> Result<Option<Vec<u8>>> {
+    use noodles_sam::header::record::value::map::read_group::tag;
+    let Some(first) = family.read_groups.first() else {
+        return Ok(None);
+    };
+    if family.read_groups.len() == 1 {
+        return Ok(Some(first.clone()));
+    }
+    let namespace = family
+        .namespace
+        .as_ref()
+        .ok_or("consensus family missing namespace")?;
+    if let Some(id) = cache.get(namespace) {
+        return Ok(Some(id.clone()));
+    }
+    let source = header
+        .read_groups()
+        .get(first.as_slice())
+        .ok_or("unknown consensus read group")?;
+    let metadata = source.other_fields();
+    let mut merged = noodles_sam::header::record::value::Map::default();
+    for key in [tag::SAMPLE, tag::LIBRARY] {
+        if let Some(value) = metadata.get(&key) {
+            merged.other_fields_mut().insert(key, value.clone());
+        }
+    }
+    let offset = cache.len() + 1;
+    let id = (offset..)
+        .map(|i| format!("kira-umi.consensus.{i}").into_bytes())
+        .find(|candidate| !header.read_groups().contains_key(candidate.as_slice()))
+        .ok_or("consensus read group ID exhausted")?;
+    header.read_groups_mut().insert(id.clone().into(), merged);
+    cache.insert(namespace.clone(), id.clone());
+    Ok(Some(id))
 }

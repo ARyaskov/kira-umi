@@ -7,6 +7,7 @@ mod duplex_group;
 mod io;
 mod mapping;
 mod matrix;
+mod molecular_bam;
 mod tables;
 mod tags;
 
@@ -46,6 +47,8 @@ enum Command {
     Duplex(consensus::Consensus),
     /// Call reference-aligned consensus from SAM/BAM/CRAM molecular families.
     AlignedConsensus(aligned_consensus::AlignedConsensus),
+    /// Prepare coordinate-sorted molecular evidence for pileup.
+    MolecularBam(molecular_bam::MolecularBam),
     /// Filter unaligned consensus FASTQ by base calls and quality.
     #[command(alias = "filter")]
     FilterConsensus(consensus::Filter),
@@ -71,6 +74,7 @@ impl Args {
             Command::CopyUmi(args) => args.run(),
             Command::Dedup(args) => args.run(hardware, align::Operation::Dedup),
             Command::Simplex(args) => args.run(false),
+            Command::MolecularBam(args) => args.run(),
             Command::AlignedConsensus(args) => args.run(),
             Command::Duplex(args) => args.run(true),
             Command::FilterConsensus(args) => args.run(),
