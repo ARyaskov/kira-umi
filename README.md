@@ -62,5 +62,6 @@ positionally corresponding observations. They emit unaligned FASTQ.
 - [Input schemas, CLI behavior, and compatibility](docs/COMPATIBILITY.md)
 - [SAM tags and genomic coordinate conventions](docs/SAM_TAGS.md)
 - [KIRA ecosystem integration](docs/KIRA_INTEGRATION.md)
+- [Molecular QC and pipeline JSON](docs/MOLECULAR_QC.md)
 - [Validation and performance](docs/ENGINEERING_REPORT.md)
 - [Build and release process](docs/RELEASING.md)

@@ -88,10 +88,26 @@ pub fn distinct_outputs(first: &Path, second: &Path) -> io::Result<()> {
             .ok_or_else(|| io::Error::other("expected a file path"))?;
         Ok(parent.canonicalize()?.join(name))
     }
+    fn aliases(a: &Path, b: &Path) -> io::Result<bool> {
+        let a = destination_key(a)?;
+        let b = destination_key(b)?;
+        if a == b {
+            return Ok(true);
+        }
+        match (a.try_exists()?, b.try_exists()?) {
+            (true, true) => Ok(a.canonicalize()? == b.canonicalize()?),
+            (false, false) if a.parent() == b.parent() => {
+                // Ask the destination filesystem how it treats case and Unicode
+                // spelling, even when neither output has been created yet.
+                let probe = tempfile::tempdir_in(a.parent().unwrap())?;
+                File::create_new(probe.path().join(a.file_name().unwrap()))?;
+                probe.path().join(b.file_name().unwrap()).try_exists()
+            }
+            _ => Ok(false),
+        }
+    }
     if first == second
-        || (first != Path::new("-")
-            && second != Path::new("-")
-            && destination_key(first)? == destination_key(second)?)
+        || (first != Path::new("-") && second != Path::new("-") && aliases(first, second)?)
     {
         return Err(io::Error::other(
             "paired outputs must have distinct destinations",

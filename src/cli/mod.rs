@@ -8,6 +8,7 @@ mod io;
 mod mapping;
 mod matrix;
 mod molecular_bam;
+mod qc;
 mod tables;
 mod tags;
 
@@ -19,12 +20,20 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 #[derive(Parser)]
 #[command(version, about)]
 pub struct Args {
+    /// Write molecular QC for extraction, correction, grouping or counting.
+    #[arg(long, global = true)]
+    qc_json: Option<std::path::PathBuf>,
+    /// Sample label to join stages in a QC bundle.
+    #[arg(long, global = true, requires = "qc_json")]
+    qc_sample: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Bundle stage reports and companion kira-qc JSON for one sample.
+    Qc(qc::Bundle),
     /// Extract molecular and cellular barcodes from FASTQ.
     Extract(Box<barcodes::Extract>),
     /// Discover cell barcodes by read rank, distinct UMIs or knee.
@@ -62,25 +71,35 @@ enum Command {
 }
 
 impl Args {
-    pub fn run(self) -> Result<()> {
+    pub fn run(self, matches: &clap::ArgMatches) -> Result<()> {
         let hardware = Hardware::detect()?;
+        let report = qc::Report::prepare(matches, self.qc_json, self.qc_sample)?;
+        let mut metrics = qc::Metrics::default();
+        if report.is_some() && !matches!(self.command, Command::Extract(_) | Command::Correct(_)) {
+            metrics.families = Some(qc::Families::default());
+        }
         match self.command {
-            Command::Extract(args) => args.run(),
+            Command::Qc(args) => args.run(),
+            Command::Extract(args) => args.run(&mut metrics),
             Command::Whitelist(args) => args.run(),
-            Command::Correct(args) => args.run(hardware),
-            Command::DuplexGroup(args) => args.run(hardware),
-            Command::Group(args) => args.run(hardware, align::Operation::Group),
-            Command::Markdup(args) => args.run(hardware, align::Operation::Mark),
+            Command::Correct(args) => args.run(hardware, &mut metrics),
+            Command::DuplexGroup(args) => args.run(hardware, &mut metrics),
+            Command::Group(args) => args.run(hardware, align::Operation::Group, &mut metrics),
+            Command::Markdup(args) => args.run(hardware, align::Operation::Mark, &mut metrics),
             Command::CopyUmi(args) => args.run(),
-            Command::Dedup(args) => args.run(hardware, align::Operation::Dedup),
+            Command::Dedup(args) => args.run(hardware, align::Operation::Dedup, &mut metrics),
             Command::Simplex(args) => args.run(false),
             Command::MolecularBam(args) => args.run(),
             Command::AlignedConsensus(args) => args.run(),
             Command::Duplex(args) => args.run(true),
             Command::FilterConsensus(args) => args.run(),
-            Command::CountTab(args) => args.run(hardware),
-            Command::Count(args) => args.run(hardware),
+            Command::CountTab(args) => args.run(hardware, &mut metrics),
+            Command::Count(args) => args.run(hardware, &mut metrics),
             Command::Matrix(args) => args.run(),
+        }?;
+        if let Some(report) = report {
+            report.finish(metrics)?;
         }
+        Ok(())
     }
 }

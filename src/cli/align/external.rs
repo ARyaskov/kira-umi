@@ -17,7 +17,7 @@ use std::{
 use kira_umi::grouping::UmiCount;
 
 use super::{
-    AlignmentPolicy, BamReader, BamWriter, Context, Decision, FilterStats, FivePrimeEnd,
+    AlignmentPolicy, BamReader, BamWriter, Context, Decision, Families, FilterStats, FivePrimeEnd,
     GroupingMethod, GroupingOptions, GroupingScratch, Hardware, Namespace, Operation, OutputFormat,
     PackedUmi, Record, Result, Template, collect_groups, is_alternate, propagate_alternates,
     read_key, visit_groups, write_record,
@@ -43,6 +43,7 @@ pub(super) fn process(
     options: Options,
     pool: Option<&rayon::ThreadPool>,
     stats: &mut FilterStats,
+    qc: &mut Option<Families>,
 ) -> Result<Processed> {
     let root = directory.path();
     let mut names = name_partitions(root, "reads", options.partitions);
@@ -112,7 +113,7 @@ pub(super) fn process(
     {
         let mut batches = DecisionBatch::new(&mut decisions, options.memory_budget);
         for part in contexts.iter().filter(|part| part.count > 0) {
-            process_context(part, &options, pool, &mut batches, 1)?;
+            process_context(part, &options, pool, &mut batches, 1, qc)?;
         }
         batches.flush()?;
     }
@@ -591,6 +592,7 @@ fn process_context(
     pool: Option<&rayon::ThreadPool>,
     decisions: &mut DecisionBatch<'_>,
     depth: u8,
+    qc: &mut Option<Families>,
 ) -> Result<()> {
     if options.fits(partition.bytes, partition.count) {
         return visit_groups(
@@ -598,7 +600,11 @@ fn process_context(
             options.hardware,
             options.grouping,
             partition.load()?,
+            qc.is_some(),
             |batch| {
+                if let (Some(total), Some(f)) = (qc.as_mut(), batch.qc) {
+                    total.merge(f);
+                }
                 for (ordinal, decision) in batch.records {
                     decisions.push(ordinal, decision)?;
                 }
@@ -621,7 +627,7 @@ fn process_context(
     }
     drop(reader);
     if !mixed {
-        return process_heavy_context(partition, options, decisions);
+        return process_heavy_context(partition, options, decisions, qc);
     }
 
     let home = partition.path.parent().unwrap();
@@ -636,7 +642,7 @@ fn process_context(
     fs::remove_file(&partition.path)?;
     finish_contexts(&mut children)?;
     for child in children.iter().filter(|p| p.count > 0) {
-        process_context(child, options, pool, decisions, depth + 1)?;
+        process_context(child, options, pool, decisions, depth + 1, qc)?;
     }
     Ok(())
 }
@@ -651,6 +657,7 @@ fn process_heavy_context(
     partition: &ContextPartition,
     options: &Options,
     decisions: &mut DecisionBatch<'_>,
+    qc: &mut Option<Families>,
 ) -> Result<()> {
     let mut grouped = HashMap::<PackedUmi, Aggregate>::new();
     let mut reader = partition.reader()?;
@@ -694,11 +701,18 @@ fn process_heavy_context(
             count: agg.reads,
         })
         .collect();
+    if let Some(f) = qc.as_mut() {
+        f.before += counts.len() as u128;
+        f.observed += partition.count as u128;
+    }
     GroupingScratch::default().visit_aggregated(
         options.hardware,
         counts,
         options.grouping,
         |nodes, members| {
+            if let Some(f) = qc.as_mut() {
+                f.visit(nodes, members);
+            }
             let representative = grouped[&nodes[members[0]].umi].best.records;
             for &member in members {
                 grouped.get_mut(&nodes[member].umi).unwrap().family = Some(representative);

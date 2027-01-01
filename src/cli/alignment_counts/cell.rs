@@ -45,10 +45,14 @@ pub(super) fn resolve(
     hardware: Hardware,
     cell: Cell,
     raw: bool,
+    mut qc: Option<&mut super::Families>,
 ) -> Result<Vec<(FeatureContext, MolecularCounts)>> {
     let mut rows = Vec::with_capacity(cell.len());
     let mut winners = HashMap::new();
     for (i, (key, counter)) in cell.into_iter().enumerate() {
+        if let Some(f) = qc.as_mut() {
+            f.before += counter.distinct_umis() as u128;
+        }
         let mut support = counter.into_support();
         if raw {
             support = collapse(hardware, support)?;
@@ -64,6 +68,9 @@ pub(super) fn resolve(
                 *owner = None;
             }
         }
+        if let Some(f) = qc.as_mut() {
+            f.observed += observed_reads as u128;
+        }
         rows.push((
             key,
             MolecularCounts {
@@ -75,6 +82,9 @@ pub(super) fn resolve(
     }
     for (n, owner) in winners.into_values() {
         if let Some(i) = owner {
+            if let Some(f) = qc.as_mut() {
+                f.add(n);
+            }
             rows[i].1.molecules += 1;
             rows[i].1.retained_reads += n;
         }

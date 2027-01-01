@@ -26,6 +26,8 @@ kira-count = { version = "0.2.0", default-features = false }
 noodles-sam = "0.96.0"
 rayon = "1.12.0"
 regex = { version = "1.13.2", default-features = false, features = ["std", "perf"] }
+# kira-count 0.2.0 pins this exact serde_json release.
+serde_json = { version = "=1.0.157", features = ["arbitrary_precision"] }
 tempfile = "3.27.0"
 
 [dev-dependencies]

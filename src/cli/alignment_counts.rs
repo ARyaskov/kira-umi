@@ -22,6 +22,7 @@ use super::{
     io::Destination,
     mapping::{FilterStats, MappingArgs},
     matrix::{MexOptions, MexWriter},
+    qc::Families,
     tables::{COUNT_HEADER, write_counts},
 };
 
@@ -110,7 +111,7 @@ pub struct Count {
 }
 
 impl Count {
-    pub fn run(self, hardware: Hardware) -> Result<()> {
+    pub fn run(self, hardware: Hardware, qc: &mut super::qc::Metrics) -> Result<()> {
         let gex = self.count_profile == Profile::Cellranger;
         if gex && (self.paired || self.annotation.enabled()) {
             return Err("paired and annotation assignment require the native count profile".into());
@@ -209,6 +210,7 @@ impl Count {
             };
             if gex && !eligible_xf(record, self.xf_representatives)? {
                 stats.ambiguous_feature += 1;
+                qc.xf_excluded += 1;
                 continue;
             }
             let feature = match &mut assigner {
@@ -263,7 +265,7 @@ impl Count {
         };
         if let Some(dir) = self.matrix_dir {
             let mut mex = MexWriter::new(dir, self.mex)?;
-            plan.execute(store, |key, counts| {
+            plan.execute(store, &mut qc.families, |key, counts| {
                 mex.push(
                     [&key.sample, &key.library, &key.cell, &key.feature],
                     counts.molecules,
@@ -273,10 +275,13 @@ impl Count {
         } else {
             Destination::with_text(self.stdout, |writer| {
                 writeln!(writer, "{COUNT_HEADER}")?;
-                plan.execute(store, |key, counts| write_counts(writer, key, counts))
+                plan.execute(store, &mut qc.families, |key, counts| {
+                    write_counts(writer, key, counts)
+                })
             })?;
         }
         stats.report(self.mapping);
+        qc.filters = stats;
         Ok(())
     }
 }
@@ -350,6 +355,7 @@ impl Plan {
     fn execute(
         self,
         store: spill::Store,
+        qc: &mut Option<Families>,
         mut emit: impl FnMut(&FeatureContext, MolecularCounts) -> Result<()>,
     ) -> Result<()> {
         use rayon::prelude::*;
@@ -363,18 +369,25 @@ impl Plan {
             None
         };
         let mut scratch = GroupingScratch::default();
+        let enabled = qc.is_some();
         let solve = |scratch: &mut GroupingScratch, job: cell::Cell| -> Result<_> {
-            if self.gex {
-                return cell::resolve(self.hardware, job, self.raw);
-            }
-            job.into_iter()
-                .map(|(key, counter)| {
-                    Ok((
-                        key,
-                        counter.count_with_scratch(self.hardware, self.options, scratch)?,
-                    ))
-                })
-                .collect()
+            let mut local = enabled.then(Families::default);
+            let rows = if self.gex {
+                cell::resolve(self.hardware, job, self.raw, local.as_mut())?
+            } else {
+                job.into_iter()
+                    .map(|(key, counter)| {
+                        let counts = match local.as_mut() {
+                            Some(f) => f.count(&counter, self.hardware, self.options, scratch)?,
+                            None => {
+                                counter.count_with_scratch(self.hardware, self.options, scratch)?
+                            }
+                        };
+                        Ok((key, counts))
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            };
+            Ok((rows, local))
         };
         let mut flush = |jobs: &mut Vec<cell::Cell>| -> Result<()> {
             if jobs.is_empty() {
@@ -395,7 +408,11 @@ impl Plan {
                     .collect()
             };
             for result in results {
-                for (key, counts) in result? {
+                let (rows, local) = result?;
+                if let (Some(q), Some(f)) = (qc.as_mut(), local) {
+                    q.merge(f);
+                }
+                for (key, counts) in rows {
                     emit(&key, counts)?;
                 }
             }

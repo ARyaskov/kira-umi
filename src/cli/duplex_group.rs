@@ -54,7 +54,7 @@ struct Template {
 }
 
 impl DuplexGroup {
-    pub fn run(self, hardware: Hardware) -> Result<()> {
+    pub fn run(self, hardware: Hardware, qc: &mut super::qc::Metrics) -> Result<()> {
         if self.umi_tag == Tag::UMI_ID || self.cell_tag == Some(Tag::UMI_ID) {
             return Err("MI is reserved for duplex family output".into());
         }
@@ -207,7 +207,20 @@ impl DuplexGroup {
                 method: GroupingMethod::FgbioAdjacency,
                 radius: self.edit_distance_threshold,
             };
+            if let Some(f) = qc.families.as_mut() {
+                f.before += counts.len() as u128;
+                f.observed += counts.iter().map(|n| n.count as u128).sum::<u128>();
+            }
             for family in group(hardware, &counts, options)? {
+                if let Some(f) = qc.families.as_mut() {
+                    let mut sizes = [0u64; 2];
+                    for n in &family.members {
+                        for template in &templates[&n.umi] {
+                            sizes[usize::from(template.strand == 'B')] += 1;
+                        }
+                    }
+                    f.strand_family(sizes.iter().sum(), sizes[0] > 0 && sizes[1] > 0);
+                }
                 next_id += 1;
                 for member in family.members {
                     for template in &templates[&member.umi] {
@@ -238,6 +251,7 @@ impl DuplexGroup {
         writer.finish().map_err(io::Error::other)?;
         destination.commit()?;
         stats.report(self.mapping);
+        qc.filters = stats;
         Ok(())
     }
 }

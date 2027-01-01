@@ -522,6 +522,7 @@ dependencies = [
  "noodles-sam",
  "rayon",
  "regex",
+ "serde_json",
  "tempfile",
 ]
 

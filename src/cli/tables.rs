@@ -47,7 +47,7 @@ impl From<GroupingArgs> for GroupingOptions {
 }
 
 impl CountTab {
-    pub fn run(self, hardware: Hardware) -> Result<()> {
+    pub fn run(self, hardware: Hardware, qc: &mut super::qc::Metrics) -> Result<()> {
         let options = self.grouping.into();
         let mut reader = input(&self.stdin)?;
         Destination::with_text(self.stdout, |writer| {
@@ -80,7 +80,7 @@ impl CountTab {
                         Ordering::Less => return Err(format!("line {row}: contexts must be sorted by sample, library, cell, and feature").into()),
                         Ordering::Equal => {}
                         Ordering::Greater => {
-                            emit(writer, context, &counter, hardware, options)?;
+                            emit(writer, context, &counter, hardware, options,qc)?;
                             counter.clear();
                         }
                     }
@@ -104,7 +104,7 @@ impl CountTab {
                     .map_err(|error| format!("line {row}: {error}"))?;
             }
             if let Some(context) = current {
-                emit(writer, &context, &counter, hardware, options)?;
+                emit(writer, &context, &counter, hardware, options, qc)?;
             }
             Ok(())
         })
@@ -127,14 +127,19 @@ fn parse_row(line: &str) -> Result<[&str; 6]> {
     Ok(fields)
 }
 
-pub fn emit(
+fn emit(
     writer: &mut dyn Write,
     key: &FeatureContext,
     counter: &MoleculeCounter,
     hardware: Hardware,
     options: GroupingOptions,
+    qc: &mut super::qc::Metrics,
 ) -> Result<()> {
-    write_counts(writer, key, counter.count(hardware, options)?)
+    let counts = match &mut qc.families {
+        Some(f) => f.count(counter, hardware, options, &mut Default::default())?,
+        None => counter.count(hardware, options)?,
+    };
+    write_counts(writer, key, counts)
 }
 pub(super) fn write_counts(
     writer: &mut dyn Write,

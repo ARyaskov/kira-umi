@@ -157,7 +157,7 @@ pub struct Extract {
 }
 
 impl Extract {
-    pub fn run(self) -> Result<()> {
+    pub fn run(self, qc: &mut super::qc::Metrics) -> Result<()> {
         let paired = self.read2_in.is_some() || self.interleaved;
         if self.format == ExtractFormat::Ubam && self.barcode_output == BarcodeOutput::SamComment {
             return Err("--barcode-output sam-comment requires FASTQ output".into());
@@ -291,6 +291,8 @@ impl Extract {
             let i1 = index_record(index1.as_mut(), one, "I1")?;
             let i2 = index_record(index2.as_mut(), one, "I2")?;
             let Some(one) = one else { break };
+            qc.fragments += 1;
+            qc.reads += 1 + u64::from(two.is_some());
             match extraction.prepare(
                 [Some(one), two, i1, i2],
                 structures,
@@ -298,7 +300,9 @@ impl Extract {
                 self.min_umi_quality,
                 self.min_cell_quality,
             )? {
-                Selection::Keep => {}
+                Selection::Keep => {
+                    qc.barcodes.extracted += 1;
+                }
                 Selection::LowQuality => {
                     low_quality += 1;
                     continue;
@@ -309,12 +313,13 @@ impl Extract {
                 }
             }
             if let Some((whitelist, min_posterior)) = &correction {
-                extraction.correct_cell(
+                let status = extraction.correct_cell(
                     whitelist,
                     self.correction_method,
                     *min_posterior,
                     &mut correction_scratch,
                 )?;
+                qc.barcodes.correction(status);
             }
             if emit[0] {
                 output1.write(
@@ -346,6 +351,8 @@ impl Extract {
                 "kira-umi: discarded {low_quality} reads or read pairs below barcode quality thresholds"
             );
         }
+        qc.barcodes.pattern_miss = unmatched;
+        qc.barcodes.low_quality = low_quality;
         report_unmatched(unmatched);
         Ok(())
     }
@@ -729,7 +736,7 @@ impl Extraction {
         method: CorrectionMethod,
         min_posterior: f64,
         scratch: &mut Vec<usize>,
-    ) -> Result<()> {
+    ) -> Result<Correction> {
         if self.cell.is_empty() {
             return Err("--whitelist requires a cell barcode read structure".into());
         }
@@ -744,7 +751,7 @@ impl Extraction {
         if let Correction::Exact(barcode) | Correction::Corrected { barcode, .. } = correction {
             write!(self.corrected_cell, "{barcode}")?;
         }
-        Ok(())
+        Ok(correction)
     }
 
     fn record<'a>(
@@ -981,7 +988,7 @@ pub struct Correct {
 }
 
 impl Correct {
-    pub fn run(self, hardware: Hardware) -> Result<()> {
+    pub fn run(self, hardware: Hardware, qc: &mut super::qc::Metrics) -> Result<()> {
         let min_posterior = self
             .method
             .validate(self.edit_distance_threshold, self.min_posterior)?;
@@ -1015,6 +1022,8 @@ impl Correct {
                 } else {
                     (whitelist.correct(raw, quality, &mut scratch)?, None)
                 };
+                qc.barcodes.extracted += 1;
+                qc.barcodes.correction(correction);
                 match correction {
                     Correction::Exact(barcode) => write!(output, "{raw}\t{barcode}\texact\t0")?,
                     Correction::Corrected {

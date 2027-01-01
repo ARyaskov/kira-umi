@@ -48,6 +48,7 @@ pub(super) struct MappingArgs {
 
 #[derive(Default)]
 pub(super) struct FilterStats {
+    pub primary: u64,
     pub alternate: u64,
     unmapped: u64,
     qc_fail: u64,
@@ -61,6 +62,20 @@ pub(super) struct FilterStats {
 }
 
 impl FilterStats {
+    pub fn exclusions(&self) -> serde_json::Value {
+        serde_json::json!({
+            "alternate": self.alternate,
+            "unmapped": self.unmapped,
+            "qc_fail": self.qc_fail,
+            "low_mapq": self.low_mapq,
+            "unknown_mapq": self.unknown_mapq,
+            "multimapper": self.multimapper,
+            "missing_nh": self.missing_nh,
+            "hit_index": self.hit_index,
+            "mate_filtered": self.mate_filtered,
+            "ambiguous_feature": self.ambiguous_feature,
+        })
+    }
     pub fn report(&self, args: MappingArgs) {
         if args.filter_stats {
             eprintln!(
@@ -123,6 +138,7 @@ impl std::fmt::Display for MappingArgs {
 
 impl MappingArgs {
     pub fn accepts_primary(&self, record: &Record, stats: &mut FilterStats) -> Result<bool> {
+        stats.primary += 1;
         if record.flags().is_unmapped() {
             return exclude(&mut stats.unmapped);
         }

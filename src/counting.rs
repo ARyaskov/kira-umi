@@ -131,6 +131,37 @@ impl MoleculeCounter {
         })
     }
 
+    /// Count while observing the total support of each retained family once.
+    pub fn count_with_sizes(
+        &self,
+        hardware: Hardware,
+        options: GroupingOptions,
+        scratch: &mut GroupingScratch,
+        mut visit: impl FnMut(u64),
+    ) -> Result<MolecularCounts, CountError> {
+        let mut result = MolecularCounts {
+            observed_reads: self.observed_reads,
+            retained_reads: 0,
+            molecules: 0,
+        };
+        scratch
+            .visit_aggregated(
+                hardware,
+                self.support
+                    .iter()
+                    .map(|(&umi, &count)| UmiCount { umi, count }),
+                options,
+                |nodes, members| {
+                    let size = members.iter().map(|&i| nodes[i].count).sum::<u64>();
+                    visit(size);
+                    result.retained_reads += size;
+                    result.molecules += 1;
+                },
+            )
+            .map_err(CountError::Grouping)?;
+        Ok(result)
+    }
+
     /// Consume this context and return the original per-UMI read support.
     pub fn into_support(self) -> HashMap<PackedUmi, u64> {
         self.support

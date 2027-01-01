@@ -26,6 +26,7 @@ use super::{
     Result,
     io::Destination,
     mapping::{FilterStats, MappingArgs},
+    qc::Families,
     tables::GroupingArgs,
 };
 
@@ -109,7 +110,12 @@ struct AlignmentPolicy {
 }
 
 impl Align {
-    pub fn run(self, hardware: Hardware, operation: Operation) -> Result<()> {
+    pub fn run(
+        self,
+        hardware: Hardware,
+        operation: Operation,
+        qc: &mut super::qc::Metrics,
+    ) -> Result<()> {
         let options = GroupingOptions::from(self.grouping);
         if operation == Operation::Mark && options.method == GroupingMethod::Percentile {
             return Err("markdup does not support percentile filtering; use dedup".into());
@@ -171,6 +177,7 @@ impl Align {
                         operation,
                         scratch: GroupingScratch::default(),
                         family_offset: 0,
+                        qc: qc.families.as_mut(),
                     },
                     policy,
                     self.max_records,
@@ -195,6 +202,7 @@ impl Align {
                 },
                 pool.as_ref(),
                 &mut stats,
+                &mut qc.families,
             )?;
             write_output(self.stdout, header, reference, |writer| {
                 processed.write_to(writer, operation)
@@ -222,7 +230,11 @@ impl Align {
                 hardware,
                 options,
                 groups,
+                qc.families.is_some(),
                 |batch| {
+                    if let (Some(total), Some(f)) = (qc.families.as_mut(), batch.qc) {
+                        total.merge(f);
+                    }
                     for (ordinal, decision) in batch.records {
                         decisions[ordinal] = match decision {
                             Decision::Family { id, winner } => Decision::Family {
@@ -246,6 +258,7 @@ impl Align {
             })?;
         }
         stats.report(self.mapping);
+        qc.filters = stats;
         Ok(())
     }
 }
@@ -332,6 +345,7 @@ fn collect_groups(
 }
 
 struct GroupDecisions {
+    qc: Option<Families>,
     families: u64,
     records: Vec<(usize, Decision)>,
 }
@@ -341,6 +355,7 @@ fn visit_groups(
     hardware: Hardware,
     options: GroupingOptions,
     groups: BTreeMap<Context, Vec<Template>>,
+    measure: bool,
     mut write: impl FnMut(GroupDecisions) -> Result<()>,
     family_id: impl Fn(u64, [usize; 2]) -> u64 + Sync,
 ) -> Result<()> {
@@ -356,12 +371,14 @@ fn visit_groups(
                     .map(|ordinal| (ordinal, Decision::Filtered)),
             );
         }
+        let mut qc = measure.then(Families::default);
         let families = assign_group(
             hardware,
             options,
             &context,
             members,
             scratch,
+            qc.as_mut(),
             |number, representative, template| {
                 let decision = Decision::Family {
                     id: family_id(number, representative),
@@ -372,6 +389,7 @@ fn visit_groups(
             },
         )?;
         Ok(GroupDecisions {
+            qc,
             families,
             records: decisions,
         })
@@ -413,9 +431,17 @@ fn assign_group(
     context: &Context,
     mut templates: Vec<Template>,
     scratch: &mut GroupingScratch,
+    mut qc: Option<&mut Families>,
     mut visit: impl FnMut(u64, [usize; 2], &Template) -> Result<()>,
 ) -> Result<u64> {
+    if let Some(f) = qc.as_mut() {
+        f.observed += templates.len() as u128;
+    }
     if let [template] = templates.as_slice() {
+        if let Some(f) = qc.as_mut() {
+            f.before += 1;
+            f.add(1);
+        }
         visit(1, template.records, template)?;
         return Ok(1);
     }
@@ -428,6 +454,9 @@ fn assign_group(
         by_umi.insert(entries[0].umi, start..end);
         start = end;
     }
+    if let Some(f) = qc.as_mut() {
+        f.before += by_umi.len() as u128;
+    }
     let counts = by_umi.iter().map(|(&umi, range)| UmiCount {
         umi,
         count: range.len() as u64,
@@ -438,6 +467,9 @@ fn assign_group(
         .visit_aggregated(hardware, counts, options, |counts, members| {
             if result.is_err() {
                 return;
+            }
+            if let Some(f) = qc.as_mut() {
+                f.visit(counts, members);
             }
             families += 1;
             let representative = counts[members[0]].umi;
@@ -477,6 +509,7 @@ struct StreamContext {
 }
 
 struct SortedStream<'a> {
+    qc: Option<&'a mut Families>,
     writer: &'a mut BamWriter,
     grouping: GroupingOptions,
     hardware: Hardware,
@@ -502,6 +535,7 @@ impl SortedStream<'_> {
             &batch.key,
             batch.templates,
             &mut self.scratch,
+            self.qc.as_deref_mut(),
             |number, winner, template| {
                 decisions[template.records[0]] = Decision::Family {
                     id: self.family_offset + number,
