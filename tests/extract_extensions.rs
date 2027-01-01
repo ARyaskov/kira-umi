@@ -527,3 +527,80 @@ fn interleaved_barcode_only_second_mate_keeps_the_first_template() {
     );
     assert_eq!(result.stdout, b"@q_AC_GT/1\nTC\n+\nIJ\n");
 }
+
+#[test]
+fn sam_comments_keep_raw_quality_and_only_add_confident_cell_ids() {
+    let temp = tempfile::tempdir().unwrap();
+    let whitelist = temp.path().join("whitelist.tsv");
+    std::fs::write(&whitelist, "AA\t0\nCC\t99\n").unwrap();
+    let result = call(
+        &[
+            "extract",
+            "--read-structure",
+            "2C2M2B+T",
+            "--barcode-output",
+            "sam-comment",
+            "--whitelist",
+            whitelist.to_str().unwrap(),
+            "--correction-method",
+            "bayesian",
+        ],
+        concat!(
+            "@read description\nCATGACGT\n+\n55345678\n",
+            "@unmatched\nGGTGACGT\n+\n55345678\n",
+        ),
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        result.stdout,
+        concat!(
+            "@read RX:Z:TG\tQX:Z:34\tCR:Z:CA\tCY:Z:55\tBC:Z:AC\tQT:Z:56\tCB:Z:CC\nGT\n+\n78\n",
+            "@unmatched RX:Z:TG\tQX:Z:34\tCR:Z:GG\tCY:Z:55\tBC:Z:AC\tQT:Z:56\nGT\n+\n78\n",
+        )
+        .as_bytes()
+    );
+}
+
+#[test]
+fn duplex_fastq_comments_preserve_segment_order_and_quality_boundaries() {
+    let result = call(
+        &[
+            "extract",
+            "--interleaved",
+            "--read-structure",
+            "2M+T",
+            "--read-structure2",
+            "3M+T",
+            "--duplex-umi",
+            "--barcode-output",
+            "sam-comment",
+        ],
+        "@q/1\nACG\n+\n123\n@q/2\nGTAC\n+\n4567\n",
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        result.stdout,
+        b"@q/1 RX:Z:AC-GTA\tQX:Z:12 456\nG\n+\n3\n@q/2 RX:Z:AC-GTA\tQX:Z:12 456\nC\n+\n7\n"
+    );
+    let one_segment = call(
+        &[
+            "extract",
+            "--read-structure",
+            "2M+T",
+            "--duplex-umi",
+            "--barcode-output",
+            "sam-comment",
+        ],
+        "@q\nACG\n+\n123\n",
+    );
+    assert!(!one_segment.status.success());
+    assert!(String::from_utf8_lossy(&one_segment.stderr).contains("two UMI-bearing source reads"));
+}

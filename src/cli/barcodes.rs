@@ -82,6 +82,13 @@ enum ExtractFormat {
     Ubam,
 }
 
+#[derive(Clone, Copy, Default, Eq, PartialEq, ValueEnum)]
+enum BarcodeOutput {
+    #[default]
+    NameSuffix,
+    SamComment,
+}
+
 #[derive(Clone, Copy, Eq, PartialEq, ValueEnum)]
 enum BarcodeOnly {
     R1,
@@ -98,6 +105,21 @@ pub struct Extract {
     structure: Structure,
     #[arg(long, value_enum, default_value = "fastq")]
     format: ExtractFormat,
+    /// Store FASTQ barcodes in the read name or in SAM tags after the name.
+    #[arg(long, value_enum, default_value = "name-suffix")]
+    barcode_output: BarcodeOutput,
+    /// Join two source-read UMI segments with a hyphen in RX.
+    #[arg(long)]
+    duplex_umi: bool,
+    /// Correct cell barcodes against this whitelist before writing CB.
+    #[arg(long)]
+    whitelist: Option<PathBuf>,
+    #[arg(long, value_enum, default_value = "distance", requires = "whitelist")]
+    correction_method: CorrectionMethod,
+    #[arg(long, default_value_t = 1, requires = "whitelist")]
+    barcode_edit_distance_threshold: u8,
+    #[arg(long, requires = "whitelist")]
+    min_posterior: Option<f64>,
     /// SAM read-group ID for uBAM output.
     #[arg(long)]
     read_group: Option<String>,
@@ -137,6 +159,28 @@ pub struct Extract {
 impl Extract {
     pub fn run(self) -> Result<()> {
         let paired = self.read2_in.is_some() || self.interleaved;
+        if self.format == ExtractFormat::Ubam && self.barcode_output == BarcodeOutput::SamComment {
+            return Err("--barcode-output sam-comment requires FASTQ output".into());
+        }
+        let structured =
+            self.format == ExtractFormat::Ubam || self.barcode_output == BarcodeOutput::SamComment;
+        if !structured && (self.whitelist.is_some() || self.duplex_umi) {
+            return Err("cell correction and duplex UMI extraction require uBAM or --barcode-output sam-comment".into());
+        }
+        let correction = self
+            .whitelist
+            .as_deref()
+            .map(|path| -> Result<_> {
+                let radius = self.barcode_edit_distance_threshold;
+                let min_posterior = self
+                    .correction_method
+                    .validate(radius, self.min_posterior)?;
+                let whitelist =
+                    self.correction_method
+                        .load_whitelist(path, Hardware::detect()?, radius)?;
+                Ok((whitelist, min_posterior))
+            })
+            .transpose()?;
         if self.barcode_only.is_some() && !paired {
             return Err("--barcode-only requires paired or interleaved input".into());
         }
@@ -232,7 +276,12 @@ impl Extract {
             .read2_out
             .map(|path| Output::open(path, None, None))
             .transpose()?;
-        let mut extraction = Extraction::default();
+        let mut extraction = Extraction {
+            barcode_output: self.barcode_output,
+            duplex_umi: self.duplex_umi,
+            ..Extraction::default()
+        };
+        let mut correction_scratch = Vec::new();
         let mut low_quality = 0u64;
         let mut unmatched = 0u64;
         loop {
@@ -258,6 +307,14 @@ impl Extract {
                     unmatched += 1;
                     continue;
                 }
+            }
+            if let Some((whitelist, min_posterior)) = &correction {
+                extraction.correct_cell(
+                    whitelist,
+                    self.correction_method,
+                    *min_posterior,
+                    &mut correction_scratch,
+                )?;
             }
             if emit[0] {
                 output1.write(
@@ -389,10 +446,10 @@ impl Output {
     ) -> Result<()> {
         match &mut self.writer {
             ExtractOutput::File(output) => {
-                output.write_record(&extraction.record(original, trimmed))?
+                output.write_record(&extraction.record(original, trimmed)?)?
             }
             ExtractOutput::Stream(output) => {
-                output.write_record(&extraction.record(original, trimmed))?
+                output.write_record(&extraction.record(original, trimmed)?)?
             }
             ExtractOutput::Ubam(output) => {
                 output.write(extraction, original, trimmed, second_mate)?
@@ -429,15 +486,7 @@ impl UnmappedWriter {
             Some(_) => kira_fastq::canonical_read_id(original.id()),
             None => original.id(),
         };
-        if id.is_empty()
-            || id.len() > 254
-            || id == b"*"
-            || !id
-                .iter()
-                .all(|&byte| matches!(byte, b'!'..=b'?' | b'A'..=b'~'))
-        {
-            return Err("FASTQ read name cannot be represented as a SAM QNAME".into());
-        }
+        validate_sam_name(id)?;
         *self.record.name_mut() = Some(id.into());
 
         let mut flags = Flags::UNMAPPED;
@@ -482,11 +531,30 @@ impl UnmappedWriter {
                 data.insert(quality_tag, Value::String(qualities.into()));
             }
         }
+        if !extraction.corrected_cell.is_empty() {
+            data.insert(
+                Tag::CELL_BARCODE_ID,
+                Value::String(extraction.corrected_cell.as_slice().into()),
+            );
+        }
         self.writer
             .write_record_buf(&self.record)
             .map_err(io::Error::other)?;
         Ok(())
     }
+}
+
+fn validate_sam_name(id: &[u8]) -> Result<()> {
+    if id.is_empty()
+        || id.len() > 254
+        || id == b"*"
+        || !id
+            .iter()
+            .all(|&byte| matches!(byte, b'!'..=b'?' | b'A'..=b'~'))
+    {
+        return Err("FASTQ read name cannot be represented as a SAM QNAME".into());
+    }
+    Ok(())
 }
 
 fn bam_header(
@@ -549,6 +617,9 @@ struct Extraction {
     cell_quality: Vec<u8>,
     sample: Vec<u8>,
     sample_quality: Vec<u8>,
+    corrected_cell: Vec<u8>,
+    barcode_output: BarcodeOutput,
+    duplex_umi: bool,
     header: Vec<u8>,
 }
 
@@ -568,6 +639,7 @@ impl Extraction {
             &mut self.cell_quality,
             &mut self.sample,
             &mut self.sample_quality,
+            &mut self.corrected_cell,
         ] {
             buffer.clear();
         }
@@ -581,6 +653,7 @@ impl Extraction {
                 Err(error) => return Err(error.into()),
             }
         }
+        let mut umi_parts = 0;
         for (index, (structure, part)) in structures.into_iter().zip(&self.parts).enumerate() {
             if structure.is_none() {
                 continue;
@@ -597,6 +670,14 @@ impl Extraction {
             {
                 return Ok(Selection::LowQuality);
             }
+            if self.duplex_umi && !part.umi.is_empty() {
+                PackedUmi::encode(&part.umi)?;
+                if umi_parts > 0 {
+                    self.umi.push(b'-');
+                    self.umi_quality.push(b' ');
+                }
+                umi_parts += 1;
+            }
             self.umi.extend_from_slice(&part.umi);
             self.umi_quality.extend_from_slice(&part.umi_quality);
             self.cell.extend_from_slice(&part.cell);
@@ -604,7 +685,13 @@ impl Extraction {
             self.sample.extend_from_slice(&part.sample);
             self.sample_quality.extend_from_slice(&part.sample_quality);
         }
-        PackedUmi::encode(&self.umi)?;
+        if self.duplex_umi {
+            if umi_parts != 2 {
+                return Err("--duplex-umi requires exactly two UMI-bearing source reads".into());
+            }
+        } else {
+            PackedUmi::encode(&self.umi)?;
+        }
         for barcode in [&self.cell, &self.sample] {
             if !barcode.is_empty() {
                 PackedUmi::encode(barcode)?;
@@ -636,33 +723,81 @@ impl Extraction {
         ]
     }
 
+    fn correct_cell(
+        &mut self,
+        whitelist: &BarcodeWhitelist,
+        method: CorrectionMethod,
+        min_posterior: f64,
+        scratch: &mut Vec<usize>,
+    ) -> Result<()> {
+        if self.cell.is_empty() {
+            return Err("--whitelist requires a cell barcode read structure".into());
+        }
+        let raw = PackedUmi::encode(&self.cell)?;
+        let correction = if method.probabilistic() {
+            whitelist
+                .correct_bayesian(raw, &self.cell_quality, min_posterior, scratch)?
+                .correction
+        } else {
+            whitelist.correct(raw, Some(&self.cell_quality), scratch)?
+        };
+        if let Correction::Exact(barcode) | Correction::Corrected { barcode, .. } = correction {
+            write!(self.corrected_cell, "{barcode}")?;
+        }
+        Ok(())
+    }
+
     fn record<'a>(
         &'a mut self,
         original: FastqRecord<'a>,
         trimmed: Option<usize>,
-    ) -> FastqRecord<'a> {
+    ) -> Result<FastqRecord<'a>> {
         let id = original.id();
-        let canonical = kira_fastq::canonical_read_id(id);
         self.header.clear();
-        self.header.extend_from_slice(canonical);
-        if !self.sample.is_empty() {
-            self.header.push(b'_');
-            self.header.extend_from_slice(&self.sample);
+        if self.barcode_output == BarcodeOutput::SamComment {
+            validate_sam_name(id)?;
+            self.header.extend_from_slice(id);
+            self.header.push(b' ');
+            append_tag(&mut self.header, Tag::UMI_SEQUENCE, &self.umi);
+            append_tag(&mut self.header, Tag::UMI_QUALITY_SCORES, &self.umi_quality);
+            if !self.cell.is_empty() {
+                append_tag(&mut self.header, Tag::CELL_BARCODE_SEQUENCE, &self.cell);
+                append_tag(
+                    &mut self.header,
+                    Tag::CELL_BARCODE_QUALITY_SCORES,
+                    &self.cell_quality,
+                );
+            }
+            if !self.sample.is_empty() {
+                append_tag(&mut self.header, Tag::SAMPLE_BARCODE_SEQUENCE, &self.sample);
+                append_tag(
+                    &mut self.header,
+                    Tag::SAMPLE_BARCODE_QUALITY_SCORES,
+                    &self.sample_quality,
+                );
+            }
+            if !self.corrected_cell.is_empty() {
+                append_tag(&mut self.header, Tag::CELL_BARCODE_ID, &self.corrected_cell);
+            }
+            self.header.pop();
+        } else {
+            let canonical = kira_fastq::canonical_read_id(id);
+            self.header.extend_from_slice(canonical);
+            for barcode in [&self.sample, &self.cell, &self.umi] {
+                if !barcode.is_empty() {
+                    self.header.push(b'_');
+                    self.header.extend_from_slice(barcode);
+                }
+            }
+            let mate_suffix = &id[canonical.len()..];
+            if mate_suffix.starts_with(b"/") {
+                self.header.extend_from_slice(mate_suffix);
+            }
+            self.header
+                .extend_from_slice(&original.header()[id.len()..]);
         }
-        if !self.cell.is_empty() {
-            self.header.push(b'_');
-            self.header.extend_from_slice(&self.cell);
-        }
-        self.header.push(b'_');
-        self.header.extend_from_slice(&self.umi);
-        let mate_suffix = &id[canonical.len()..];
-        if mate_suffix.starts_with(b"/") {
-            self.header.extend_from_slice(mate_suffix);
-        }
-        self.header
-            .extend_from_slice(&original.header()[id.len()..]);
         let (bases, qualities) = self.template(original, trimmed);
-        FastqRecord::new(&self.header, bases, qualities)
+        Ok(FastqRecord::new(&self.header, bases, qualities))
     }
 
     fn template<'a>(
@@ -678,6 +813,13 @@ impl Extraction {
             None => (original.seq(), original.qual()),
         }
     }
+}
+
+fn append_tag(header: &mut Vec<u8>, tag: Tag, value: &[u8]) {
+    header.extend_from_slice(tag.as_ref());
+    header.extend_from_slice(b":Z:");
+    header.extend_from_slice(value);
+    header.push(b'\t');
 }
 
 #[derive(Clone, Copy, ValueEnum)]

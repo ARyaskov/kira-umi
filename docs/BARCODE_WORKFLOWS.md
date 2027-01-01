@@ -61,3 +61,31 @@ Barcode segments and their qualities concatenate in R1, R2,
 I1, I2 order. Index and barcode-only structures consume every base
 without retaining a template. Index IDs and record counts must match
 the biological FASTQ inputs.
+
+## Passing SAM tags through alignment
+
+Use `extract --barcode-output sam-comment` to keep the original FASTQ
+read ID and write a tab-delimited SAM tag comment. This mode replaces
+existing FASTQ comments. Run `kira_ls_aligner mem -C` on the resulting
+FASTQ files to transfer the fields into aligned records. The output
+includes `RX/QX`, `CR/CY` for available cell barcodes, and `BC/QT` for
+available sample barcodes. Both mates receive the same barcode tags.
+
+Add `--whitelist` with optional `--correction-method bayesian` or
+`--correction-method cellranger` to assign `CB` before alignment.
+uBAM supports the same correction options. Raw sequences and qualities
+are always preserved. Ambiguous and unmatched corrections retain the
+read and omit `CB`. Filter for assigned cells before running a command
+that requires `CB`.
+
+For duplex libraries, `--duplex-umi` requires UMI segments from exactly
+two input reads. It stores those segments in input order with a
+hyphen in `RX` and a space between quality segments in `QX` as defined
+by the SAM tag specification. Use uBAM or SAM-comment FASTQ so the
+segment boundary can be preserved.
+
+Run the paired-end integration fixture with both binaries available.
+
+```sh
+python3 scripts/check_aligner_barcodes.py target/debug/kira-umi /path/to/kira_ls_aligner
+```
