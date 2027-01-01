@@ -1,6 +1,7 @@
 mod assignment;
 mod cell;
 mod spill;
+mod transcript;
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
@@ -190,7 +191,7 @@ impl Count {
             BamReader::open_with_reference(&self.stdin, reference).map_err(io::Error::other)?
         };
         let header = reader.header().clone();
-        let mut assigner = self.annotation.load(&header, self.paired)?;
+        let mut assigner = self.annotation.load(&header, self.paired, self.per_cell)?;
         let mut pairs = assignment::PendingPairs::default();
         let mut store = spill::Store::new(&self)?;
         if self.matrix_dir.is_some() && !gex && !self.per_cell {

@@ -19,7 +19,7 @@ use noodles_sam::{
     header::record::value::map::reference_sequence::tag::MOLECULE_TOPOLOGY,
 };
 
-use super::{Result, string_tag};
+use super::{Result, string_tag, transcript::Transcripts};
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Strand {
@@ -38,11 +38,24 @@ enum Format {
     Saf,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum Policy {
+    /// Check transcripts for single-end per-cell GTF gene counts with transcript IDs.
+    Auto,
+    /// Require a single transcript to explain the alignment and its splice junctions.
+    Transcript,
+    /// Use the union of features overlapping covered bases.
+    Overlap,
+}
+
 #[derive(Args)]
 pub(super) struct AnnotationArgs {
     /// Assign features directly from genomic annotation.
     #[arg(long)]
     annotation: Option<PathBuf>,
+    /// Decide how alignments must match the annotation.
+    #[arg(long, requires = "annotation", value_enum, default_value = "auto")]
+    annotation_policy: Policy,
     /// Override the annotation format inferred from its extension.
     #[arg(long, requires = "annotation", value_enum)]
     annotation_format: Option<Format>,
@@ -71,6 +84,7 @@ impl AnnotationArgs {
         &self,
         source_header: &noodles_sam::Header,
         paired: bool,
+        per_cell: bool,
     ) -> Result<Option<Assigner>> {
         let Some(path) = &self.annotation else {
             return Ok(None);
@@ -84,7 +98,7 @@ impl AnnotationArgs {
             Some(Format::Saf) => AnnotationFormat::Saf,
             None => AnnotationFormat::detect(path)?,
         };
-        let records = annotation::parse(
+        let mut records = annotation::parse(
             path,
             format,
             &self.annotation_feature_type,
@@ -97,7 +111,31 @@ impl AnnotationArgs {
                     .into(),
             );
         }
-        let index = FeatureIndex::build(&records)?;
+        let eligible = !paired
+            && format == AnnotationFormat::Gtf
+            && self.annotation_feature_type == "exon"
+            && self.annotation_group_by == "gene_id";
+        let transcript = match self.annotation_policy {
+            Policy::Auto => {
+                eligible
+                    && per_cell
+                    && records
+                        .iter()
+                        .any(|r| r.attrs.contains_key("transcript_id"))
+            }
+            Policy::Transcript if !eligible => return Err(
+                "--annotation-policy transcript requires single-end GTF exons grouped by gene_id"
+                    .into(),
+            ),
+            Policy::Transcript => true,
+            Policy::Overlap => false,
+        };
+        let (index, transcripts) = if transcript {
+            let (index, transcripts) = Transcripts::build(&mut records)?;
+            (index, Some(transcripts))
+        } else {
+            (FeatureIndex::build(&records)?, None)
+        };
         let mut header = Header::default();
         for (id, (name, sequence)) in source_header.reference_sequences().iter().enumerate() {
             header.ref_names.push(std::str::from_utf8(name)?.to_owned());
@@ -132,6 +170,7 @@ impl AnnotationArgs {
         };
         Ok(Some(Assigner {
             index,
+            transcripts,
             header,
             config,
             stats: Stats::default(),
@@ -141,6 +180,7 @@ impl AnnotationArgs {
 
 pub(super) struct Assigner {
     index: FeatureIndex,
+    transcripts: Option<Transcripts>,
     header: Header,
     config: CountingConfig,
     stats: Stats,
@@ -150,6 +190,14 @@ impl Assigner {
     /// Resolve a single whole-unit assignment. No fractional contribution
     /// or alternative feature can become an integer molecule observation.
     pub fn feature(&mut self, first: &Record, mate: Option<&Record>) -> Result<Option<&str>> {
+        if let Some(transcripts) = &mut self.transcripts {
+            return transcripts.assign(
+                &self.index,
+                &self.header,
+                self.config.strandedness,
+                &normalize_record(first)?,
+            );
+        }
         let fragment = Fragment {
             qname: first.name().map_or_else(String::new, |name| {
                 String::from_utf8_lossy(name).into_owned()
