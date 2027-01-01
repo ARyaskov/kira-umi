@@ -131,6 +131,11 @@ impl MoleculeCounter {
         })
     }
 
+    /// Consume this context and return the original per-UMI read support.
+    pub fn into_support(self) -> HashMap<PackedUmi, u64> {
+        self.support
+    }
+
     pub fn contains(&self, umi: PackedUmi) -> bool {
         self.support.contains_key(&umi)
     }

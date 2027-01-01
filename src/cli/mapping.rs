@@ -80,7 +80,11 @@ impl FilterStats {
     }
 }
 
-fn integer(record: &Record, tag: Tag, range: std::ops::RangeInclusive<u32>) -> Result<Option<u32>> {
+pub(super) fn integer(
+    record: &Record,
+    tag: Tag,
+    range: std::ops::RangeInclusive<u32>,
+) -> Result<Option<u32>> {
     let Some(value) = record.data().get(&tag) else {
         return Ok(None);
     };

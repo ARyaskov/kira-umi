@@ -3,7 +3,7 @@ use std::{cmp::Ordering, io::Write, path::PathBuf};
 use clap::Args;
 use kira_umi::{
     Hardware, PackedUmi,
-    counting::{FeatureContext, MoleculeCounter},
+    counting::{FeatureContext, MolecularCounts, MoleculeCounter},
     grouping::{GroupingMethod, GroupingOptions},
 };
 
@@ -134,7 +134,13 @@ pub fn emit(
     hardware: Hardware,
     options: GroupingOptions,
 ) -> Result<()> {
-    let counts = counter.count(hardware, options)?;
+    write_counts(writer, key, counter.count(hardware, options)?)
+}
+pub(super) fn write_counts(
+    writer: &mut dyn Write,
+    key: &FeatureContext,
+    counts: MolecularCounts,
+) -> Result<()> {
     writeln!(
         writer,
         "{}\t{}\t{}\t{}\t{}\t{}\t{}",
