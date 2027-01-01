@@ -92,3 +92,90 @@ fn resolve_after_raw_correction_and_drop_cross_gene_ties_per_cell() {
             .success()
     );
 }
+
+// CB, GX, UB and xf projected from the six eligible reads in the four
+// discordant entries of the 10x Genomics PBMC 1k v3 chromosome 21 BAM.
+// The published filtered matrix has one molecule in each named entry.
+#[test]
+fn pbmc_corrected_ub_is_final_within_each_assigned_gene() {
+    let rows = [
+        (
+            "TAGATCGTCACAACCA",
+            "ENSG00000280433",
+            "UB:Z:ACCATTTACACT",
+            25,
+        ),
+        (
+            "TAGATCGTCACAACCA",
+            "ENSG00000280433",
+            "UB:Z:ACCATTTACACT",
+            17,
+        ),
+        (
+            "TAGATCGTCACAACCA",
+            "ENSG00000160218",
+            "UB:Z:ACCATTTACACT",
+            25,
+        ),
+        (
+            "TAGATCGTCACAACCA",
+            "ENSG00000160218",
+            "UB:Z:ACCATTTACACT",
+            17,
+        ),
+        (
+            "CAGATTGAGAACGTGC",
+            "ENSG00000182871",
+            "UB:Z:GTTACTATTCGC",
+            25,
+        ),
+        (
+            "CAGATTGAGAACGTGC",
+            "ENSG00000173638",
+            "UB:Z:GTTACTATTCGC",
+            25,
+        ),
+    ];
+    let args = ["--count-profile", "cellranger"];
+    let expected = concat!(
+        "*\t*\tCAGATTGAGAACGTGC\tENSG00000173638\t1\t1\t1\n",
+        "*\t*\tCAGATTGAGAACGTGC\tENSG00000182871\t1\t1\t1\n",
+        "*\t*\tTAGATCGTCACAACCA\tENSG00000160218\t1\t2\t2\n",
+        "*\t*\tTAGATCGTCACAACCA\tENSG00000280433\t1\t2\t2",
+    );
+    assert_eq!(data(run(&rows, &args)), expected);
+    let tmp = tempfile::tempdir().unwrap();
+    let qc = tmp.path().join("qc.json");
+    let mut spill = args.to_vec();
+    spill.extend([
+        "--threads",
+        "2",
+        "--memory-budget",
+        "1024",
+        "--max-entries",
+        "1",
+        "--qc-json",
+        qc.to_str().unwrap(),
+    ]);
+    assert_eq!(data(run(&rows, &spill)), expected);
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(qc).unwrap()).unwrap();
+    assert_eq!(
+        report["families"]["size_histogram"],
+        serde_json::json!({"1":2,"2":2})
+    );
+    assert_eq!(report["exclusions"]["family_filter_support"], 0);
+    let mut representatives = args.to_vec();
+    representatives.push("--xf-representatives");
+    assert_eq!(
+        data(run(&rows, &representatives)),
+        expected.replace("\t2\t2", "\t1\t1")
+    );
+    // Removing one supporting read must not eliminate the lower-support gene.
+    assert_eq!(
+        data(run(&rows[..3], &args)),
+        concat!(
+            "*\t*\tTAGATCGTCACAACCA\tENSG00000160218\t1\t1\t1\n",
+            "*\t*\tTAGATCGTCACAACCA\tENSG00000280433\t1\t2\t2",
+        )
+    );
+}

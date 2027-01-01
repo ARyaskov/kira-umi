@@ -50,7 +50,7 @@ pub struct Count {
     stdout: PathBuf,
     #[arg(long)]
     reference: Option<PathBuf>,
-    /// Select native grouping or cell-level GEX conflict resolution.
+    /// Select native grouping or Cell Ranger input rules and raw UMI resolution.
     #[arg(long, value_enum, default_value = "native")]
     count_profile: Profile,
     /// Native grouping method (default directional, unique for UB).
@@ -297,8 +297,8 @@ impl Count {
         let plan = Plan {
             hardware,
             options,
-            gex,
-            raw: tag != UB,
+            // A corrected UB is already assigned to its gene by the producer.
+            resolve_raw: gex && tag != UB,
             limit: self.memory_budget.unwrap_or(usize::MAX),
             threads: self.threads,
         };
@@ -391,8 +391,7 @@ fn read_umi(record: &Record, tag: Tag, gex: bool) -> Result<PackedUmi> {
 struct Plan {
     hardware: Hardware,
     options: GroupingOptions,
-    gex: bool,
-    raw: bool,
+    resolve_raw: bool,
     limit: usize,
     threads: usize,
 }
@@ -420,11 +419,10 @@ impl Plan {
         let solve = |scratch: &mut GroupingScratch, job: cell::Cell| -> Result<_> {
             let mut local = enabled.then(Families::default);
             let mut assignments = Vec::new();
-            let rows = if self.gex {
+            let rows = if self.resolve_raw {
                 cell::resolve(
                     self.hardware,
                     job,
-                    self.raw,
                     local.as_mut(),
                     trace.then_some(&mut assignments),
                 )?
@@ -495,7 +493,7 @@ impl Plan {
                 + key.cell.len()
                 + key.feature.len()
                 + 96 * size;
-            let continued = self.gex
+            let continued = self.resolve_raw
                 && jobs
                     .last()
                     .is_some_and(|job| cell::same_cell(&job[0].0, &key));

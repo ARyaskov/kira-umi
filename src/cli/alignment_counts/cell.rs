@@ -57,7 +57,6 @@ fn collapse(
 pub(super) fn resolve(
     hardware: Hardware,
     cell: Cell,
-    raw: bool,
     mut qc: Option<&mut super::Families>,
     mut audit: Option<&mut Vec<Assignment>>,
 ) -> Result<Vec<(FeatureContext, MolecularCounts)>> {
@@ -67,19 +66,16 @@ pub(super) fn resolve(
         if let Some(f) = qc.as_mut() {
             f.before += counter.distinct_umis() as u128;
         }
-        let mut support = counter.into_support();
-        if raw {
-            support = collapse(hardware, support, |raw, root, reads| {
-                if let Some(entries) = audit.as_mut() {
-                    entries.push(Assignment {
-                        row: i,
-                        raw,
-                        corrected: Some(root),
-                        reads,
-                    });
-                }
-            })?;
-        }
+        let support = collapse(hardware, counter.into_support(), |raw, root, reads| {
+            if let Some(entries) = audit.as_mut() {
+                entries.push(Assignment {
+                    row: i,
+                    raw,
+                    corrected: Some(root),
+                    reads,
+                });
+            }
+        })?;
         let mut observed_reads = 0;
         for (umi, n) in support {
             observed_reads += n;

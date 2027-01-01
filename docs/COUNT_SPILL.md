@@ -7,9 +7,9 @@ With a budget, reaching the estimated size, `--max-entries` or
 entry and context caps remain hard errors.
 
 Equal-sized run levels compact with a fan-in of 16. Counts for a given
-feature and UMI merge before correction. Native grouping operates per
-feature context. The Cell Ranger profile keeps all genes for one cell
-together until conflicts are resolved. Either unit must fit in the
+feature and UMI merge before correction. Native grouping and corrected UB counting operate per
+feature context. For raw UMIs the Cell Ranger profile keeps all genes for
+one cell together until conflicts are resolved. Either unit must fit in the
 target budget. `--max-group-umis` applies even across run boundaries.
 The budget estimates context and UMI storage. Worker scratch space,
 file buffers, in-flight results, matrix metadata and allocator overhead

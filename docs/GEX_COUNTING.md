@@ -2,11 +2,14 @@
 
 Use `count --count-profile cellranger` on primary, assigned GEX records.
 This profile requires cell barcodes (CB) and defaults to corrected UB.
-Counting UB uses exact identity even under the native profile. The profile
+Count UB by exact identity within each sample, library, cell and gene.
+The same corrected UB in two eligible genes counts once in each. The
+producer has already resolved gene assignments. Use raw UR or RX if
+cross-gene conflict resolution is still needed. The profile
 does not silently substitute raw UMIs. Use `--umi-tag UR` or `--umi-tag RX`
 for raw observations. UY or QX is validated when present.
 
-Within a gene, each raw UMI points to its most abundant strictly stronger
+For raw input only, each UMI within a gene points to its most abundant strictly stronger
 Hamming-one neighbor. Lexical order breaks ties between candidate parents.
 Pool support at the root. For each corrected UMI across genes, retain only
 a unique maximum by pooled support, dropping tied maxima entirely.
@@ -23,3 +26,10 @@ and interprets [BAM tags](https://www.10xgenomics.com/support/software/cell-rang
 It assumes upstream gene assignment and cell correction. Raw tie-breaking
 is explicit here. Full pipeline equivalence and probe assays are outside
 the profile.
+
+
+The corrected-UB regression uses eligible observations from chromosome 21
+of [10x Genomics PBMC 1k v3](https://www.10xgenomics.com/datasets/1-k-pbm-cs-from-a-healthy-donor-v-3-chemistry-3-standard-3-0-0)
+(Cell Ranger 3.0.0, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
+The test retains the CB, GX, UB and xf fields, strips the single GEM group
+suffix and replaces unrelated alignment fields with placeholders.
