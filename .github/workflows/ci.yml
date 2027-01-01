@@ -24,6 +24,20 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo check --locked --no-default-features
 
+  features:
+    needs: lint
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [core, bam, cli]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - run: python3 -B scripts/check_features.py "${{ matrix.mode }}"
+
   test:
     needs: lint
     strategy:
