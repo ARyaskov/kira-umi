@@ -6,8 +6,8 @@ deduplication, molecular counting, and consensus from pre-oriented observations.
 ## Build
 
 Use Rust **1.100.1** and a native C build toolchain for the BGZF dependency from
-`kira-bam`. The CLI requires AVX2 on x86_64 or NEON on aarch64. The binary
-checks CPU capabilities at startup.
+`kira-bam`. Packed-distance queries use AVX2 or NEON when detected at runtime. The
+portable scalar kernel supports other CPUs.
 
 ```sh
 cargo build --release --locked

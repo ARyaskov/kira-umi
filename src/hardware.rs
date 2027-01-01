@@ -1,8 +1,19 @@
 use std::{error::Error, fmt};
 
-/// Proof that this process can execute the required CPU instructions.
+use crate::sequence::hamming_bits;
+
+/// Exact distance kernel selected for the current process.
 #[derive(Clone, Copy, Debug)]
-pub struct Hardware(());
+pub struct Hardware(Kernel);
+
+#[derive(Clone, Copy, Debug)]
+enum Kernel {
+    Scalar,
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
+    #[cfg(target_arch = "aarch64")]
+    Neon,
+}
 
 /// The current process does not have the required instruction set.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -17,29 +28,46 @@ impl fmt::Display for UnsupportedHardware {
 impl Error for UnsupportedHardware {}
 
 impl Hardware {
-    /// Validate the runtime architecture and OS-enabled CPU capabilities.
+    /// Select the best kernel available at runtime, with a portable fallback.
+    ///
+    /// The result type is preserved for existing callers.
     pub fn detect() -> Result<Self, UnsupportedHardware> {
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
-            return Ok(Self(()));
+            return Ok(Self(Kernel::Avx2));
         }
         #[cfg(target_arch = "aarch64")]
         if std::arch::is_aarch64_feature_detected!("neon") {
-            return Ok(Self(()));
+            return Ok(Self(Kernel::Neon));
         }
-        Err(UnsupportedHardware)
+        Ok(Self::scalar())
+    }
+
+    /// Select the portable packed-distance kernel explicitly.
+    pub const fn scalar() -> Self {
+        Self(Kernel::Scalar)
+    }
+
+    /// Kernel name for reproducible benchmark and diagnostic output.
+    pub const fn kernel_name(self) -> &'static str {
+        match self.0 {
+            Kernel::Scalar => "scalar",
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx2 => "avx2",
+            #[cfg(target_arch = "aarch64")]
+            Kernel::Neon => "neon",
+        }
     }
 
     pub(crate) fn distances(self, query: u128, candidates: [u128; 2]) -> [u8; 2] {
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        {
-            // SAFETY: Hardware can only be constructed after runtime feature detection.
-            unsafe { distances(query, candidates) }
-        }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        {
-            let _ = (query, candidates);
-            unreachable!("Hardware cannot be constructed on this architecture")
+        match self.0 {
+            Kernel::Scalar => candidates.map(|candidate| hamming_bits(query, candidate)),
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: AVX2 was verified when constructing the private variant.
+            Kernel::Avx2 => unsafe { distances(query, candidates) },
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: NEON was verified when constructing the private variant.
+            Kernel::Neon => unsafe { distances(query, candidates) },
         }
     }
 }

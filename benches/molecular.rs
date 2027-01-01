@@ -8,10 +8,13 @@ use kira_umi::{
 };
 
 fn main() {
-    let hardware = Hardware::detect().expect("benchmark requires supported hardware");
+    let hardware = Hardware::detect().unwrap();
     println!(
-        "length\tunique_umis\tqueries\tradius\tstrategy\tbuild_ms\tquery_ms\tverified_ms\tgroup_ms\tfamilies\thits"
+        "kernel\tlength\tunique_umis\tqueries\tradius\tstrategy\tbuild_ms\tquery_ms\tverified_ms\tgroup_ms\tfamilies\thits"
     );
+    if hardware.kernel_name() != "scalar" {
+        run(Hardware::scalar(), 32, 32, 1);
+    }
     for (size, query_count, radius) in [
         (32, 32, 1),
         (256, 256, 1),
@@ -102,7 +105,8 @@ fn run(hardware: Hardware, size: usize, query_count: usize, radius: u8) {
     );
     let hits = actual.iter().map(Vec::len).sum::<usize>();
     println!(
-        "{LENGTH}\t{size}\t{queries}\t{radius}\t{:?}\t{build_ms:.3}\t{query_ms:.3}\t{verified_ms:.3}\t{group_ms:.3}\t{}\t{hits}",
+        "{}\t{LENGTH}\t{size}\t{queries}\t{radius}\t{:?}\t{build_ms:.3}\t{query_ms:.3}\t{verified_ms:.3}\t{group_ms:.3}\t{}\t{hits}",
+        hardware.kernel_name(),
         index.strategy(),
         families.len()
     );
