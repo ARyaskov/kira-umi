@@ -16,7 +16,7 @@ path. The scalar fallback is included in both builds.
 
 ## Preflight
 
-Run the following from the repository root. The feature checks build
+Run the following from the repository root with Python 3.12 or later. The feature checks build
 each configuration, validate its dependencies and run the PBMC example
 and Rustdoc tests. The archive smoke test also checks the two expected
 directional families in the six-read PBMC fixture.
@@ -30,6 +30,7 @@ python3 -B scripts/check_features.py cli
 cargo test --locked
 cargo test --release --locked
 cargo package --locked
+python3 -B scripts/check_package.py
 cargo publish --locked --dry-run
 ```
 

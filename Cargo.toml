@@ -8,6 +8,28 @@ description = "Exact molecular identifier grouping and counting"
 repository = "https://github.com/ARyaskov/kira-umi"
 categories = ["science::bioinformatics::sequence-analysis", "command-line-utilities"]
 keywords = ["umi", "bioinformatics", "sequencing"]
+include = [
+    "/src/**/*.rs",
+    "/benches/molecular.rs",
+    "/tests/*.rs",
+    "/tests/fixtures/pbmc/README.md",
+    "/tests/fixtures/pbmc/umis.tsv",
+    "/tests/fixtures/pbmc/reads.sam",
+    "/tests/fixtures/pbmc/exon.gtf",
+    "/LICENSE",
+    "/README.md",
+    "/docs/ALIGNED_CONSENSUS.md",
+    "/docs/ANNOTATION_COUNTING.md",
+    "/docs/BARCODE_WORKFLOWS.md",
+    "/docs/COMPATIBILITY.md",
+    "/docs/COUNT_SPILL.md",
+    "/docs/DUPLEX_GROUPING.md",
+    "/docs/EXTERNAL_GROUPING.md",
+    "/docs/GEX_COUNTING.md",
+    "/docs/MOLECULAR_PILEUP.md",
+    "/docs/MOLECULAR_QC.md",
+    "/docs/SAM_TAGS.md",
+]
 
 [features]
 default = ["cli"]
