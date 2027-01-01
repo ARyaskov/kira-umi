@@ -651,7 +651,7 @@ pub fn parse_tag(value: &str) -> std::result::Result<Tag, String> {
     }
 }
 
-fn mate_matches(record: &Record, mate: &Record) -> bool {
+pub(super) fn mate_matches(record: &Record, mate: &Record) -> bool {
     !record.flags().is_mate_unmapped()
         && record.flags().is_mate_reverse_complemented() == mate.flags().is_reverse_complemented()
         && record.mate_reference_sequence_id() == mate.reference_sequence_id()

@@ -1,6 +1,10 @@
 # Engineering report
 
-## Implemented scope
+## Original validation baseline
+
+The tables and measurements below describe the original release baseline.
+See the [current command inventory](COMPATIBILITY.md) for subsequent
+changes to grouping, counting, extraction and consensus.
 
 The crate separates barcode extraction and correction, genomic template
 identity, feature identity, sequence-level grouping, and consensus.

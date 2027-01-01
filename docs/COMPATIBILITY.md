@@ -6,14 +6,17 @@
 | --- | --- | --- |
 | `extract` | Single, paired, or interleaved FASTQ, including gzip and BGZF | FASTQ, gzip, BGZF, or unaligned BAM |
 | `whitelist` | Single FASTQ and a cell extraction pattern | Ranked barcode/read-count TSV |
-| `correct` | Fixed whitelist and observed raw barcode/optional quality TSV | Raw and corrected barcode, status, and distance TSV |
+| `correct` | Fixed whitelist and observed raw barcode/optional quality TSV | Raw and corrected barcode, status, distance and optional posterior TSV |
 | `copy-umi` | SAM/BAM/CRAM and read-name suffixes | SAM/BAM/CRAM with RX or OX |
 | `group` | Tagged single-end or paired SAM/BAM/CRAM | Annotated alignments |
 | `markdup` | Same as `group` | Annotated alignments and updated duplicate flags |
 | `dedup` | Same as `group` | One eligible template per molecular family and unprocessed records |
-| `count` | Single-end alignments with external feature assignments | Exact molecular counts TSV |
+| `count` | Single-end or paired alignments with tags or annotation | Exact molecular counts TSV or MEX |
 | `count-tab` / `count_tab` | Sorted preassigned molecular observation TSV | Exact molecular counts TSV |
 | `matrix` | Sorted molecular counts TSV produced by `count` or `count-tab` | Feature-by-cell 10x MEX directory |
+| `duplex-group` | Mate-ordered duplex UMI pairs | Strand-specific MI alignments |
+| `aligned-consensus` | Aligned families with MI | Merged consensus alignments |
+| `molecular-bam` | Deduplicated, grouped or consensus reads | Coordinate-sorted molecular evidence |
 | `simplex`, `duplex` | Sorted, pre-oriented family observation TSV | Plain unaligned FASTQ |
 | `filter-consensus` / `filter` | Consensus FASTQ | Plain FASTQ |
 
@@ -44,8 +47,8 @@ name, then by mate. Unmatched reads and pairs are filtered. Overlap, fuzzy
 expressions, lookarounds, and backreferences are rejected.
 
 `whitelist --expected-cells N --min-reads M` sorts by descending read
-support and resolves ties lexically. It has no cell-calling or knee model.
-`correct` finds all whitelist entries within the Hamming threshold and
+support and resolves ties lexically. The [barcode workflows](BARCODE_WORKFLOWS.md) also cover knee selection, UMI ranking and posterior correction.
+By default, `correct` finds all whitelist entries within the Hamming threshold and
 prefers minimum distance. When qualities are supplied, lower mismatch
 quality sum breaks distance ties. Equal scores are reported as ambiguous.
 The library and packed algorithms currently accept uppercase A/C/G/T
@@ -82,8 +85,8 @@ molecular context, and replays family decisions in input order. The
 `--max-records` cap applies to each read-name or molecular partition
 (alignments or templates respectively), or to the entire alignment
 set in memory mode. Increase partitions or the cap if a bucket is
-oversized. A single very large molecular group still requires a larger
-cap. The cap counts records. RSS depends on record size and worker count.
+oversized. For adaptive splitting and large-group aggregation use
+[`--memory-budget`](EXTERNAL_GROUPING.md). The cap counts records. RSS depends on record size and worker count.
 Use `--temp-dir` for the working filesystem. `--threads` processes
 independent molecular contexts in a local pool and applies decisions in
 context order. Serial and parallel modes use the same IDs and output
@@ -102,7 +105,9 @@ sample1	lib1	cell1	gene1	ACGT	4
 ```
 
 Counts output includes `molecules`, `observed_reads`, and `retained_reads`.
-SAM feature counting uses the selected `--gene-tag` (default GX) and
+See [paired and annotation assignment](ANNOTATION_COUNTING.md),
+[GEX counting](GEX_COUNTING.md) and [bounded runs](COUNT_SPILL.md).
+By default SAM feature counting uses the selected `--gene-tag` (default GX) and
 rejects missing or semicolon/comma-delimited assignments by default.
 `--ambiguous skip` excludes such records. A bulk cell field is empty.
 Namespace values missing from alignment metadata are printed as `*`.
@@ -118,7 +123,8 @@ order. Alternatively pass `--feature-map FILE`, a headerless three-column
 TSV of ID, name and type in desired row order, including zero rows.
 Every observed ID must occur exactly once in the map.
 The nonzero stream is spooled to disk and only the feature dictionary is
-retained. H5AD, HDF5, splicing layers, and multi-gene resolution remain open.
+retained. H5AD, HDF5 and splicing layers remain open. Resolve multi-gene
+assignments before export.
 
 ## Consensus input and model
 
@@ -141,6 +147,7 @@ substitution model, and log likelihood ratios quantized at a scale of one
 million. Uncertain ties and below-depth positions are N with Q0. Confidence
 uses the normalized alternate likelihoods, rounded to integer Phred and
 capped. Duplex quality is the smaller of the two agreeing strand
-qualities. Indel-aware harmonization, pre/post-tagging calibration,
-automatic strand assignment, consensus BAM, and consensus realignment
-remain open.
+qualities. For paired strand assignment see [duplex grouping](DUPLEX_GROUPING.md).
+The separate [aligned caller](ALIGNED_CONSENSUS.md) supports aligned
+indels, configurable error terms and consensus BAM. Realignment
+remains a downstream step.

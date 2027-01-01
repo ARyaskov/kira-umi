@@ -21,9 +21,14 @@ or call a separately owned API to avoid dependency cycles.
 | [kira-qc](https://github.com/ARyaskov/kira-qc) | `4b9faf768905f8a35ff32c01c8e1b066361ae181` | 0.4.0 supplies FASTQ-level QC. Molecular saturation uses inferred families and retained support after the grouping method is applied. |
 | [kira-biodata-manager](https://github.com/ARyaskov/kira-biodata-manager) | `47c66da226d6c81c33ad04315f6e6ab753b65c9d` | 0.4.0 exposes reproducible acquisition, local stores, and verification. The CLI consumes explicitly supplied inputs and references. |
 | [kira-atac](https://github.com/ARyaskov/kira-atac) | `b8cc8f8334c6f30c18a92877b4f7bbc63cf0ad68fe6ffd44b1d27868d2cf3414` | Remote default branch contained no Cargo package at inspection. A local 0.1.0 development checkout was available at `fa1d2731b9815317767c62653522b539fd2e0646ae2269f314d079370f3160d0`. Packed barcode validation and whitelist correction are reusable for assays with compatible identifiers. |
-| [kira-count](https://github.com/ARyaskov/kira-count) | `c2b22b4d29a1677a79c682d71eb2efbf32c31b6836b1d814987a4fa4d1469508` | The inspected branch had a README and no Cargo package or public assignment API. Use externally assigned feature tags or tables. |
+| [kira-count](https://github.com/ARyaskov/kira-count) | `c2b22b4d29a1677a79c682d71eb2efbf32c31b6836b1d814987a4fa4d1469508` | The original review predates the library. The published 0.2.0 API now supplies annotation parsing, feature indexing and whole-fragment assignment for `count --annotation`. |
 
-Additional direct dependencies are `clap` 4.6.10, `rayon` 1.12.0,
+The [published kira-count 0.2.0 manifest](https://docs.rs/crate/kira-count/0.2.0/source/Cargo.toml)
+requires exact serde_json 1.0.157 and thiserror 2.0.27 versions.
+The main and fuzz lockfiles keep those compatible transitive versions.
+Both graphs share one noodles-sam version.
+
+Additional direct dependencies are `flate2` 1.2.0, `clap` 4.6.10, `rayon` 1.12.0,
 `regex` 1.13.2, and `tempfile` 3.27.0. The lockfile records transitive versions.
 Routine runtime use requires no Python, Java, or reference downloads.
 

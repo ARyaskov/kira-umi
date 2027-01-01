@@ -55,8 +55,8 @@ enum Command {
     /// Count molecules from sorted, externally assigned observations.
     #[command(alias = "count_tab")]
     CountTab(tables::CountTab),
-    /// Count single-end alignments grouped by an existing feature assignment.
-    Count(alignment_counts::Count),
+    /// Count reads or paired fragments using feature tags or genomic annotation.
+    Count(Box<alignment_counts::Count>),
     /// Export exact sparse cell counts in feature-by-cell 10x MEX layout.
     Matrix(matrix::Matrix),
 }

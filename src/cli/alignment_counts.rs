@@ -1,3 +1,4 @@
+mod assignment;
 mod cell;
 mod spill;
 use std::{
@@ -17,7 +18,7 @@ use noodles_sam::alignment::record::data::field::Tag;
 
 use super::{
     Result,
-    align::parse_tag,
+    align::{mate_matches, parse_tag},
     io::Destination,
     mapping::{FilterStats, MappingArgs},
     matrix::{MexOptions, MexWriter},
@@ -71,8 +72,16 @@ pub struct Count {
     /// Native default RX. Cell Ranger defaults to corrected UB. Select UR for raw UMIs.
     #[arg(long, value_parser = parse_tag)]
     umi_tag: Option<Tag>,
-    #[arg(long, default_value = "GX", value_parser = parse_tag)]
+    #[arg(long, default_value = "GX", value_parser = parse_tag, conflicts_with="annotation")]
     gene_tag: Tag,
+    #[command(flatten)]
+    annotation: assignment::AnnotationArgs,
+    /// Count one observation per primary pair.
+    #[arg(long)]
+    paired: bool,
+    /// Maximum number of unresolved primary mates.
+    #[arg(long, requires = "paired", default_value_t = 100_000)]
+    max_pending_pairs: usize,
     /// Reject or skip missing or multiply assigned features.
     #[arg(long, value_enum, default_value = "reject")]
     ambiguous: Ambiguous,
@@ -103,6 +112,12 @@ pub struct Count {
 impl Count {
     pub fn run(self, hardware: Hardware) -> Result<()> {
         let gex = self.count_profile == Profile::Cellranger;
+        if gex && (self.paired || self.annotation.enabled()) {
+            return Err("paired and annotation assignment require the native count profile".into());
+        }
+        if self.paired && self.max_pending_pairs == 0 {
+            return Err("--max-pending-pairs must be positive".into());
+        }
         let tag = self.umi_tag.unwrap_or(if gex { UB } else { RX });
         if self.xf_representatives && (!gex || tag != UB) {
             return Err("--xf-representatives requires Cell Ranger UB input".into());
@@ -135,6 +150,8 @@ impl Count {
             BamReader::open_with_reference(&self.stdin, reference).map_err(io::Error::other)?
         };
         let header = reader.header().clone();
+        let mut assigner = self.annotation.load(&header, self.paired)?;
+        let mut pairs = assignment::PendingPairs::default();
         let mut store = spill::Store::new(&self)?;
         if self.matrix_dir.is_some() && !gex && !self.per_cell {
             return Err("--matrix-dir requires per-cell counting".into());
@@ -155,31 +172,69 @@ impl Count {
                 stats.alternate += 1;
                 continue;
             }
-            if !self.mapping.accepts_primary(&record, &mut stats)? {
-                continue;
-            }
-            if flags.is_segmented() {
-                return Err(format!("record {ordinal}: use count-tab with pre-assigned template observations for paired input").into());
-            }
-            if gex && !eligible_xf(&record, self.xf_representatives)? {
+            let pair;
+            let (record, mate) = if self.paired {
+                if !flags.is_segmented() {
+                    return Err(format!(
+                        "record {ordinal}: --paired requires paired primary records"
+                    )
+                    .into());
+                }
+                let Some(records) = pairs.add(&mut record, self.max_pending_pairs)? else {
+                    continue;
+                };
+                pair = records;
+                let [first, second] = &pair;
+                let first_passes = self.mapping.accepts_primary(first, &mut stats)?;
+                let second_passes = self.mapping.accepts_primary(second, &mut stats)?;
+                if !first_passes || !second_passes {
+                    stats.mate_filtered += u64::from(first_passes != second_passes);
+                    continue;
+                }
+                if !mate_matches(first, second) || !mate_matches(second, first) {
+                    return Err(format!("inconsistent mate metadata for {:?}", first.name()).into());
+                }
+                (first, Some(second))
+            } else {
+                if !self.mapping.accepts_primary(&record, &mut stats)? {
+                    continue;
+                }
+                if flags.is_segmented() {
+                    return Err(format!(
+                        "record {ordinal}: use --paired or count-tab for paired input"
+                    )
+                    .into());
+                }
+                (&record, None)
+            };
+            if gex && !eligible_xf(record, self.xf_representatives)? {
                 stats.ambiguous_feature += 1;
                 continue;
             }
-            let feature = match string_tag(&record, self.gene_tag)? {
-                Some(value) if !value.iter().any(|byte| matches!(byte, b';' | b',')) => value,
-                _ if matches!(self.ambiguous, Ambiguous::Skip) => {
-                    stats.ambiguous_feature += 1;
+            let feature = match &mut assigner {
+                Some(assigner) => assigner.feature(record, mate)?.map(str::as_bytes),
+                None => tagged_feature(record, mate, self.gene_tag)?,
+            };
+            let Some(feature) = feature else {
+                if matches!(self.ambiguous, Ambiguous::Skip) {
+                    stats.ambiguous_feature += 1 + u64::from(mate.is_some());
                     continue;
                 }
-                _ => return Err(format!("record {ordinal}: missing or ambiguous feature tag; use --ambiguous skip to exclude it").into()),
+                return Err(format!("record {ordinal}: missing or ambiguous feature assignment; use --ambiguous skip to exclude it").into());
             };
-            let rg = string_tag(&record, Tag::READ_GROUP)?;
+            let rg = string_tag(record, Tag::READ_GROUP)?;
             let namespace = namespace_with_policy(&header, rg, self.strict_namespace)?;
             let sample = namespace_field(&namespace.sample, "sample")?;
             let library = namespace_field(&namespace.library, "library")?;
             let feature = field(feature, "feature")?;
             let cell = if self.per_cell || gex {
-                field(required_tag(&record, self.cell_tag)?, "cell")?
+                let barcode = required_tag(record, self.cell_tag)?;
+                if let Some(mate) = mate
+                    && required_tag(mate, self.cell_tag)? != barcode
+                {
+                    return Err(format!("different cell tags for {:?}", record.name()).into());
+                }
+                field(barcode, "cell")?
             } else {
                 String::new()
             };
@@ -189,9 +244,15 @@ impl Count {
                 cell,
                 feature,
             };
-            let umi = read_umi(&record, tag, gex)?;
+            let umi = read_umi(record, tag, gex)?;
+            if let Some(mate) = mate
+                && read_umi(mate, tag, gex)? != umi
+            {
+                return Err(format!("different UMI tags for {:?}", record.name()).into());
+            }
             store.observe(context, umi)?;
         }
+        pairs.finish()?;
         let plan = Plan {
             hardware,
             options,
@@ -218,6 +279,19 @@ impl Count {
         stats.report(self.mapping);
         Ok(())
     }
+}
+
+fn tagged_feature<'a>(
+    record: &'a Record,
+    mate: Option<&'a Record>,
+    tag: Tag,
+) -> Result<Option<&'a [u8]>> {
+    let feature = string_tag(record, tag)?;
+    let consistent = match mate {
+        Some(mate) => string_tag(mate, tag)? == feature,
+        None => true,
+    };
+    Ok(feature.filter(|value| consistent && !value.iter().any(|byte| matches!(byte, b';' | b','))))
 }
 
 fn namespace_field(bytes: &[u8], label: &str) -> Result<String> {

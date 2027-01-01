@@ -21,6 +21,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 flate2 = { version = "1.2.0", default-features = false, features = ["zlib-rs"] }
 kira-fastq = "0.5.0"
 kira-bam = "0.6.4"
+kira-count = { version = "0.2.0", default-features = false }
 # Match kira-bam's alignment record types.
 noodles-sam = "0.96.0"
 rayon = "1.12.0"

@@ -426,6 +426,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "kira-count"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fcca37d52fe165c2953ef8ebb5b8fb71da8cec44f4a9543b499709930a4d2d89"
+dependencies = [
+ "clap",
+ "crc32fast",
+ "flate2",
+ "noodles-bam",
+ "noodles-bgzf",
+ "noodles-core",
+ "noodles-csi",
+ "noodles-sam",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "kira-fastq"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -497,6 +515,7 @@ dependencies = [
  "clap",
  "flate2",
  "kira-bam",
+ "kira-count",
  "kira-fastq",
  "kira-matrix",
  "kira-scio",
@@ -929,9 +948,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.158"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32677bed4724cf5acfc0a6e253be59bdf934239bd35e0e5f7c67966db69bf39a"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
