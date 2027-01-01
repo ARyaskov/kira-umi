@@ -4,7 +4,11 @@ use std::{
 };
 
 use clap::Args;
-use kira_bam::{BamReader, BamWriter, io::Record, types::OutputFormat};
+use kira_bam::{
+    BamReader, BamWriter,
+    io::{PgInfo, Record, append_pg},
+    types::OutputFormat,
+};
 use kira_umi::{PackedUmi, alignment::string_tag};
 use noodles_sam::alignment::{record::data::field::Tag, record_buf::data::field::Value};
 
@@ -33,24 +37,34 @@ impl CopyUmi {
         if separator.len() != 1 || !separator[0].is_ascii_graphic() {
             return Err("--umi-separator must be one visible ASCII character".into());
         }
-        if self.umi_tag != Tag::UMI_SEQUENCE && self.umi_tag != Tag::new(b'O', b'X') {
-            return Err("choose RX or OX as the destination UMI sequence tag".into());
-        }
+        let quality_tag = match self.umi_tag {
+            Tag::UMI_SEQUENCE => Tag::UMI_QUALITY_SCORES,
+            Tag::ORIGINAL_UMI_BARCODE_SEQUENCE => Tag::ORIGINAL_UMI_QUALITY_SCORES,
+            _ => return Err("choose RX or OX as the destination UMI sequence tag".into()),
+        };
         let reference = self.reference.as_deref();
         let mut reader = if self.stdin == Path::new("-") {
             BamReader::from_reader(io::stdin(), reference).map_err(io::Error::other)?
         } else {
             BamReader::open_with_reference(&self.stdin, reference).map_err(io::Error::other)?
         };
+        let mut header = reader.header().clone();
+        let program = PgInfo {
+            id_prefix: "kira-umi.copy-umi".into(),
+            name: "kira-umi".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            cli: std::env::args_os()
+                .map(|argument| format!("{argument:?}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            enable: true,
+        };
+        append_pg(&mut header, &program).map_err(io::Error::other)?;
         let format = OutputFormat::from_path_ext(&self.stdout);
         let destination = Destination::new(self.stdout, false)?;
-        let mut writer = BamWriter::from_writer_with_reference(
-            destination.writer()?,
-            reader.header().clone(),
-            format,
-            reference,
-        )
-        .map_err(io::Error::other)?;
+        let mut writer =
+            BamWriter::from_writer_with_reference(destination.writer()?, header, format, reference)
+                .map_err(io::Error::other)?;
         writer.write_header().map_err(io::Error::other)?;
         let mut record = Record::default();
         while reader
@@ -65,16 +79,20 @@ impl CopyUmi {
                 .map(|offset| &canonical[offset + 1..])
                 .ok_or_else(|| format!("read {original} has no UMI separator"))?;
             PackedUmi::encode(tail).map_err(|error| format!("read {original}: {error}"))?;
-            let value = tail.to_vec();
-            if let Some(existing) = string_tag(&record, self.umi_tag)?
-                && existing != value
-                && !self.overwrite
-            {
-                return Err(format!("read {original} already has a conflicting UMI tag; use --overwrite to replace it").into());
+            let previous = string_tag(&record, self.umi_tag)?;
+            if previous != Some(tail) {
+                let replacing = previous.is_some();
+                if replacing && !self.overwrite {
+                    return Err(format!("read {original} already has a conflicting UMI tag; use --overwrite to replace it").into());
+                }
+                let value = Value::String(tail.into());
+                let data = record.data_mut();
+                data.insert(self.umi_tag, value);
+                data.remove(&quality_tag);
+                if replacing {
+                    data.remove(&Tag::UMI_ID);
+                }
             }
-            record
-                .data_mut()
-                .insert(self.umi_tag, Value::String(value.into()));
             writer.write_record_buf(&record).map_err(io::Error::other)?;
         }
         writer.finish().map_err(io::Error::other)?;

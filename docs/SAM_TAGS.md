@@ -38,3 +38,14 @@ applicable because grouping and deduplication leave sequences and CIGARs
 intact.
 
 See the [SAM optional tag specification](https://samtools.github.io/hts-specs/SAMtags.pdf).
+
+## Copying a UMI from a read name
+
+`copy-umi` copies the suffix into `RX` by default or into `OX` when
+selected. If the destination already contains the same sequence, its
+qualities and `MI` are preserved. Inserting a missing sequence removes
+any orphaned companion quality tag (`QX` for `RX`, `BZ` for `OX`).
+`--overwrite` allows replacement of a different sequence. Replacement
+removes the companion quality and the record's previous `MI` so the
+record can be grouped again. The other sequence and quality tag pair
+is preserved. The command appends an `@PG` record with the invocation.
