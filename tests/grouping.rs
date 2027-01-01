@@ -33,7 +33,7 @@ fn all_index_strategies_match_independent_byte_oracle() {
         (19, 1, SearchStrategy::Scan),
         (257, 2, SearchStrategy::Pigeonhole),
         (257, 3, SearchStrategy::Pigeonhole),
-        (257, 4, SearchStrategy::Scan),
+        (257, 4, SearchStrategy::Pigeonhole),
         (19, 64, SearchStrategy::Scan),
     ] {
         let index = NeighborIndex::new(hardware, &sequences[..size], radius).unwrap();

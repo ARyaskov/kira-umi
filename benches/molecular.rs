@@ -4,13 +4,13 @@ use kira_umi::{
     Hardware, PackedUmi,
     consensus::{ConsensusOptions, SimplexConsensus, duplex},
     grouping::{GroupingMethod, GroupingOptions, UmiCount, group},
-    neighbors::NeighborIndex,
+    neighbors::{NeighborIndex, QueryStats},
 };
 
 fn main() {
     let hardware = Hardware::detect().unwrap();
     println!(
-        "kernel\tlength\tunique_umis\tqueries\tradius\tstrategy\tbuild_ms\tquery_ms\tverified_ms\tgroup_ms\tfamilies\thits"
+        "kernel\tlength\tunique_umis\tqueries\tradius\tstrategy\tbuild_ms\tquery_ms\tverified_ms\tgroup_ms\tfamilies\thits\tbucket_lookups\tbucket_entries\tdistance_checks"
     );
     if hardware.kernel_name() != "scalar" {
         run(Hardware::scalar(), 32, 32, 1);
@@ -21,6 +21,7 @@ fn main() {
         (8_192, 1_024, 1),
         (65_536, 1_024, 1),
         (65_536, 1_024, 2),
+        (4_096, 256, 4),
     ] {
         run(hardware, size, query_count, radius);
     }
@@ -75,6 +76,13 @@ fn run(hardware: Hardware, size: usize, query_count: usize, radius: u8) {
         })
         .collect();
     let query_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    let mut work = QueryStats::default();
+    for &key in keys.iter().take(queries) {
+        let stats = index.query_with_stats(key, &mut scratch).unwrap();
+        work.bucket_lookups += stats.bucket_lookups;
+        work.bucket_entries += stats.bucket_entries;
+        work.distance_checks += stats.distance_checks;
+    }
     let start = Instant::now();
     for (index, expected) in actual.iter().enumerate() {
         let query = &sequences[index];
@@ -105,10 +113,13 @@ fn run(hardware: Hardware, size: usize, query_count: usize, radius: u8) {
     );
     let hits = actual.iter().map(Vec::len).sum::<usize>();
     println!(
-        "{}\t{LENGTH}\t{size}\t{queries}\t{radius}\t{:?}\t{build_ms:.3}\t{query_ms:.3}\t{verified_ms:.3}\t{group_ms:.3}\t{}\t{hits}",
+        "{}\t{LENGTH}\t{size}\t{queries}\t{radius}\t{:?}\t{build_ms:.3}\t{query_ms:.3}\t{verified_ms:.3}\t{group_ms:.3}\t{}\t{hits}\t{}\t{}\t{}",
         hardware.kernel_name(),
         index.strategy(),
-        families.len()
+        families.len(),
+        work.bucket_lookups,
+        work.bucket_entries,
+        work.distance_checks
     );
 }
 
