@@ -63,3 +63,43 @@ fn pbmc_cli_keeps_the_cell_and_feature_on_count_tab() {
         ["*\t*\tAAAGAACGTCTGCAAT\tENSG00000205581\t2\t6\t6"]
     );
 }
+
+#[cfg(feature = "bam")]
+#[test]
+fn pbmc_alignment_api_recovers_the_observed_umis_and_reverse_ends() {
+    use kira_umi::alignment::{five_prime, required_tag};
+    use noodles_sam::alignment::record::data::field::Tag;
+    use std::collections::BTreeMap;
+
+    let mut reader = kira_bam::BamReader::open("tests/fixtures/pbmc/reads.sam").unwrap();
+    let mut record = kira_bam::io::Record::default();
+    let mut support = BTreeMap::new();
+    let mut positions = Vec::new();
+    while reader.read_record_buf(&mut record).unwrap() {
+        let end = five_prime(&record).unwrap();
+        assert!(end.reverse);
+        positions.push(end.position);
+        let tag = |name| required_tag(&record, Tag::from(name)).unwrap();
+        assert_eq!(tag(*b"CB"), b"AAAGAACGTCTGCAAT");
+        assert_eq!(tag(*b"GX"), b"ENSG00000205581");
+        *support
+            .entry(PackedUmi::encode(tag(*b"UR")).unwrap())
+            .or_insert(0) += 1;
+    }
+    assert_eq!(
+        positions,
+        [39342457, 39342508, 39342519, 39342519, 39342536, 39342557]
+    );
+    let expected: BTreeMap<_, u32> = TABLE
+        .lines()
+        .skip(1)
+        .map(|line| {
+            let (umi, n) = line.rsplit_once('\t').unwrap();
+            (
+                PackedUmi::encode(umi.rsplit('\t').next().unwrap().as_bytes()).unwrap(),
+                n.parse().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(support, expected);
+}

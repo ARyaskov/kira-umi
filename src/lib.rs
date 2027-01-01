@@ -1,6 +1,7 @@
 //! Exact molecular identifier processing. Create a [`Hardware`] token before
 //! using the runtime-dispatched neighborhood kernels.
 
+#[cfg(feature = "bam")]
 pub mod alignment;
 pub mod barcode;
 pub mod consensus;

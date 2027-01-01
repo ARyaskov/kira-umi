@@ -10,3 +10,8 @@ There are three distinct identifiers. The last two differ by one base.
 Directional grouping joins the singleton to the identifier observed twice.
 The other three reads form a separate family. These expectations follow
 from the raw observations and grouping rule, independent of CLI output.
+
+The SAM file retains the original genomic coordinates, strand, CIGAR,
+mapping quality and UR, CB and GX tags. Read names are replaced and bases
+and qualities are omitted. The records are reverse-strand 91M alignments,
+so their one-based five-prime ends are POS + 90.
