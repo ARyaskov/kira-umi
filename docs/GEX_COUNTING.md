@@ -28,9 +28,10 @@ The separate `--mapping-profile cellranger` controls MAPQ interpretation.
 
 This implements selected [GEX counting rules](https://www.10xgenomics.com/support/software/cell-ranger/latest/algorithms-overview/cr-gex-algorithm)
 and interprets [BAM tags](https://www.10xgenomics.com/support/software/cell-ranger/latest/analysis/outputs/cr-outputs-bam).
-It assumes upstream gene assignment and cell correction. Raw tie-breaking
-is explicit here. Full pipeline equivalence and probe assays are outside
-the profile.
+It assumes upstream cell correction. With raw UMIs, the profile can
+also [assign genes from a reference annotation](ANNOTATION_COUNTING.md)
+instead of reading GX. Full pipeline equivalence and probe assays are
+outside the profile.
 
 
 The corrected-UB regression uses eligible observations from chromosome 21

@@ -15,6 +15,13 @@ The budget estimates context and UMI storage. Worker scratch space,
 file buffers, in-flight results, matrix metadata and allocator overhead
 are additional. It is not a process RSS limit.
 
+With `--resolve-gene-hits`, the primary name index and summaries of
+multi-hit reads remain in memory until the end of the input, outside
+the batch budget. `--max-gene-hit-records` limits the number of mapped,
+non-supplementary records processed in this mode, including NH=1
+(default 4,000,000). Exceeding the limit fails the run. Raise it only
+when there is enough memory for the larger index.
+
 Use `--matrix-dir counts --per-cell --gzip --feature-type "Gene Expression"` to stream ordered counts
 directly into a new MEX directory. The feature dictionary, modality and
 feature cap options are shared with `matrix`. Multithreaded evaluation

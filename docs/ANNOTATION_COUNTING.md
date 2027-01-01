@@ -28,8 +28,10 @@ columns `observed_reads` and `retained_reads` report fragment support.
 
 `--max-pending-pairs` bounds the number of unmatched primary records
 held during collation. Query-name locality reduces memory demand.
-The paired and annotation paths use native counting. The Cell Ranger
-count profile retains its own feature tag and observation contract.
+Paired counting requires the native profile. For single-end annotation
+with the Cell Ranger profile, supply raw UMIs with `--umi-tag UR` or
+`--umi-tag RX`. The profile implies per-cell assignment. A corrected UB
+is specific to the original gene assignment.
 
 ## Single-end transcript assignment
 
@@ -61,7 +63,35 @@ The mapping filters still apply before assignment. In particular,
 when only one gene could explain those hits. Secondary records do not
 supply independent observations.
 
-The real-data regression projects primary alignment fields and cell
+## Resolving genomic hits to a single gene
+
+Use a complete single-end SAM or BAM with corrected cell tags and raw
+UMIs. This example assigns genes without GX or UB and then applies the
+[raw GEX counting rules](GEX_COUNTING.md).
+
+```sh
+kira-umi count --stdin mapped.bam --annotation genes.gtf \
+  --strandedness forward --mapping-profile star --resolve-gene-hits \
+  --ambiguous skip --count-profile cellranger --umi-tag UR \
+  --matrix-dir counts --feature-type "Gene Expression"
+```
+
+`--resolve-gene-hits` requires per-cell transcript assignment. It also
+works with native counting and `--per-cell`. It replaces the selection
+by `--multimappers`, `--missing-nh` or `--hit-index`. The ordinary
+primary-only policy stays in effect when the flag is omitted.
+
+Each mapped, non-supplementary record needs NH and a query name. Within
+each read group, a query name must have exactly one primary. For NH > 1,
+provide all hits with distinct HI values from 1 through NH, the same NH,
+cell barcode and raw UMI. Incomplete or inconsistent sets fail the run.
+Coordinate order is supported. The primary determines mapping and xf
+eligibility. Secondary hits supply transcript evidence only. Ignore hits
+with no compatible transcript. Count one observation if the remaining
+transcripts across all hits identify exactly one gene, even if the
+primary has no match. Zero or multiple genes follow `--ambiguous`.
+
+The real-data regressions project primary and secondary alignment fields and cell
 and UMI tags from [10x Genomics PBMC 1k v3](https://www.10xgenomics.com/datasets/1-k-pbm-cs-from-a-healthy-donor-v-3-chemistry-3-standard-3-0-0)
 ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)) after
 realignment against chromosome 21 of GRCh38 using STARsolo 2.7.11b.

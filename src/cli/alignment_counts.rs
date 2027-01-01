@@ -1,5 +1,6 @@
 mod assignment;
 mod cell;
+mod gene_hits;
 mod spill;
 mod transcript;
 use std::{
@@ -81,6 +82,12 @@ pub struct Count {
     gene_tag: Tag,
     #[command(flatten)]
     annotation: assignment::AnnotationArgs,
+    /// Count one gene per complete set of genomic hits in single-cell transcript mode.
+    #[arg(long,requires="annotation",conflicts_with_all=["paired","multimappers","missing_nh","hit_index"])]
+    resolve_gene_hits: bool,
+    /// Maximum mapped, non-supplementary records checked for gene resolution.
+    #[arg(long, requires = "resolve_gene_hits", default_value_t = 4_000_000)]
+    max_gene_hit_records: usize,
     /// Count one observation per primary pair.
     #[arg(long)]
     paired: bool,
@@ -117,13 +124,16 @@ pub struct Count {
 impl Count {
     pub fn run(self, hardware: Hardware, qc: &mut super::qc::Metrics) -> Result<()> {
         let gex = self.count_profile == Profile::Cellranger;
-        if gex && (self.paired || self.annotation.enabled()) {
-            return Err("paired and annotation assignment require the native count profile".into());
+        if gex && self.paired {
+            return Err("paired assignment requires the native count profile".into());
         }
         if self.paired && self.max_pending_pairs == 0 {
             return Err("--max-pending-pairs must be positive".into());
         }
         let tag = self.umi_tag.unwrap_or(if gex { UB } else { RX });
+        if tag == UB && (self.resolve_gene_hits || (gex && self.annotation.path().is_some())) {
+            return Err("use raw UMIs for gene reassignment, for example --umi-tag UR".into());
+        }
         if self.xf_representatives && (!gex || tag != UB) {
             return Err("--xf-representatives requires Cell Ranger UB input".into());
         }
@@ -174,6 +184,9 @@ impl Count {
                     distinct_outputs(&path, Path::new(&index))?;
                 }
             }
+            if let Some(annotation) = self.annotation.path() {
+                distinct_outputs(&path, annotation)?;
+            }
             let dest = Destination::new(path, false)?;
             let mut writer = dest.writer()?;
             writeln!(
@@ -191,7 +204,21 @@ impl Count {
             BamReader::open_with_reference(&self.stdin, reference).map_err(io::Error::other)?
         };
         let header = reader.header().clone();
-        let mut assigner = self.annotation.load(&header, self.paired, self.per_cell)?;
+        let mut assigner = self
+            .annotation
+            .load(&header, self.paired, self.per_cell || gex)?;
+        let mut gene_hits = if self.resolve_gene_hits {
+            if !(self.per_cell || gex)
+                || !assigner
+                    .as_ref()
+                    .is_some_and(assignment::Assigner::has_transcripts)
+            {
+                return Err("--resolve-gene-hits requires per-cell transcript assignment".into());
+            }
+            Some(gene_hits::Groups::new(self.max_gene_hit_records)?)
+        } else {
+            None
+        };
         let mut pairs = assignment::PendingPairs::default();
         let mut store = spill::Store::new(&self)?;
         if self.matrix_dir.is_some() && !gex && !self.per_cell {
@@ -209,6 +236,13 @@ impl Count {
         {
             ordinal += 1;
             let flags = record.flags();
+            if let (Some(groups), Some(annotation)) = (&mut gene_hits, &mut assigner)
+                && !flags.is_supplementary()
+                && !flags.is_unmapped()
+                && groups.defer(&self, &record, tag, annotation, &mut stats)?
+            {
+                continue;
+            }
             if flags.is_secondary() || flags.is_supplementary() {
                 stats.alternate += 1;
                 continue;
@@ -295,6 +329,10 @@ impl Count {
             store.observe(context, umi)?;
         }
         pairs.finish()?;
+        if let Some(groups) = gene_hits {
+            qc.xf_excluded += groups.xf_excluded;
+            groups.finish(&self, &header, &mut store, &mut stats)?;
+        }
         let plan = Plan {
             hardware,
             options,

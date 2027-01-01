@@ -19,7 +19,10 @@ use noodles_sam::{
     header::record::value::map::reference_sequence::tag::MOLECULE_TOPOLOGY,
 };
 
-use super::{Result, string_tag, transcript::Transcripts};
+use super::{
+    Result, string_tag,
+    transcript::{GeneHit, Transcripts},
+};
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Strand {
@@ -76,8 +79,8 @@ pub(super) struct AnnotationArgs {
 }
 
 impl AnnotationArgs {
-    pub fn enabled(&self) -> bool {
-        self.annotation.is_some()
+    pub fn path(&self) -> Option<&std::path::Path> {
+        self.annotation.as_deref()
     }
 
     pub fn load(
@@ -187,16 +190,30 @@ pub(super) struct Assigner {
 }
 
 impl Assigner {
-    /// Resolve a single whole-unit assignment. No fractional contribution
-    /// or alternative feature can become an integer molecule observation.
-    pub fn feature(&mut self, first: &Record, mate: Option<&Record>) -> Result<Option<&str>> {
-        if let Some(transcripts) = &mut self.transcripts {
-            return transcripts.assign(
+    pub fn has_transcripts(&self) -> bool {
+        self.transcripts.is_some()
+    }
+
+    pub fn gene_hit(&mut self, record: &Record) -> Result<GeneHit<'_>> {
+        self.transcripts
+            .as_mut()
+            .ok_or("gene hits require transcript assignment")?
+            .assign(
                 &self.index,
                 &self.header,
                 self.config.strandedness,
-                &normalize_record(first)?,
-            );
+                &normalize_record(record)?,
+            )
+    }
+
+    /// Resolve a single whole-unit assignment. No fractional contribution
+    /// or alternative feature can become an integer molecule observation.
+    pub fn feature(&mut self, first: &Record, mate: Option<&Record>) -> Result<Option<&str>> {
+        if self.has_transcripts() {
+            return Ok(match self.gene_hit(first)? {
+                GeneHit::Unique(gene) => Some(gene),
+                GeneHit::Missing | GeneHit::Ambiguous => None,
+            });
         }
         let fragment = Fragment {
             qname: first.name().map_or_else(String::new, |name| {

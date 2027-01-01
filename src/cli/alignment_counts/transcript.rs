@@ -12,6 +12,14 @@ use kira_count::{
 };
 use std::collections::HashMap;
 
+// A genomic hit without a matching transcript contributes no candidates.
+// A hit with multiple genes makes the whole read ambiguous.
+pub(super) enum GeneHit<'a> {
+    Missing,
+    Unique(&'a str),
+    Ambiguous,
+}
+
 struct Model {
     gene: String,
     chromosome: String,
@@ -82,14 +90,14 @@ impl Transcripts {
         header: &Header,
         strand: Strandedness,
         record: &AlignmentRecord,
-    ) -> Result<Option<&str>> {
+    ) -> Result<GeneHit<'_>> {
         let id = record.ref_id.ok_or("missing alignment reference")?;
         let name = header
             .ref_names
             .get(id as usize)
             .ok_or("unknown alignment reference")?;
         let Some(chr) = index.chr_id(name) else {
-            return Ok(None);
+            return Ok(GeneHit::Missing);
         };
         let start = record.pos.ok_or("missing alignment position")?;
         let cigar = record.cigar.as_ref().ok_or("missing alignment CIGAR")?;
@@ -102,7 +110,7 @@ impl Transcripts {
             );
         }
         let Some(first) = self.blocks.first() else {
-            return Ok(None);
+            return Ok(GeneHit::Missing);
         };
         index.query_blocks_into(chr, std::slice::from_ref(first), &mut self.hits);
         let reverse = record.flag & 0x10 != 0;
@@ -124,11 +132,11 @@ impl Transcripts {
             }
             let parent = model.gene.as_str();
             if gene.is_some_and(|g| g != parent) {
-                return Ok(None);
+                return Ok(GeneHit::Ambiguous);
             }
             gene = Some(parent);
         }
-        Ok(gene)
+        Ok(gene.map_or(GeneHit::Missing, GeneHit::Unique))
     }
 }
 
