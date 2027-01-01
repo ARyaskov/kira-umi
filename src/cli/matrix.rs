@@ -6,44 +6,43 @@ use std::{
 };
 
 use clap::Args;
-
-use super::tables::COUNT_HEADER;
+use flate2::{Compression, write::GzEncoder};
+use tempfile::TempDir;
 
 use super::{
     Result,
     io::{input, read_line},
+    tables::COUNT_HEADER,
 };
 
 #[derive(Args)]
 pub struct Matrix {
-    /// Sorted count-tab TSV with one row per sample/library/cell/feature.
     #[arg(long, default_value = "-")]
     stdin: PathBuf,
-    /// Create this directory with plain 10x MEX files.
+    /// Create a new feature-by-cell MEX directory.
     #[arg(long)]
     output_dir: PathBuf,
-    /// Feature modality label written to the third column of features.tsv.
+    #[command(flatten)]
+    options: MexOptions,
+}
+
+#[derive(Args)]
+pub(super) struct MexOptions {
+    /// Use this modality and use feature IDs as names without a dictionary.
+    #[arg(long, conflicts_with = "feature_map")]
+    feature_type: Option<String>,
+    /// Headerless ID, name and feature type TSV in desired row order.
     #[arg(long)]
-    feature_type: String,
-    /// Maximum number of distinct features held in the feature dictionary.
+    feature_map: Option<PathBuf>,
+    /// Compress MEX and cell metadata with gzip.
+    #[arg(long)]
+    gzip: bool,
     #[arg(long, default_value_t = 1_000_000)]
     max_features: usize,
 }
 
 impl Matrix {
     pub fn run(self) -> Result<()> {
-        if self.feature_type.trim().is_empty() || self.feature_type.chars().any(char::is_control) {
-            return Err("--feature-type must contain a nonempty TSV-safe label".into());
-        }
-        if self.output_dir.exists() {
-            return Err("matrix output directory must not already exist".into());
-        }
-        let parent = self
-            .output_dir
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let staging = tempfile::tempdir_in(parent)?;
         let mut source = input(&self.stdin)?;
         let mut text = String::new();
         if !read_line(&mut source, &mut text, 65536)?
@@ -51,106 +50,215 @@ impl Matrix {
         {
             return Err("matrix expects the count-tab output header".into());
         }
-        let mut feature_file = create(staging.path(), "features.tsv")?;
-        let mut cell_file = create(staging.path(), "barcodes.tsv")?;
-        let mut spool = BufWriter::new(tempfile::tempfile_in(staging.path())?);
-        let mut feature_ids = HashMap::new();
-        let mut cells = 0u64;
-        let mut nonzeros = 0u64;
-        let mut prior = [String::new(), String::new(), String::new(), String::new()];
+        let mut writer = MexWriter::new(self.output_dir, self.options)?;
         let mut row = 1u64;
         while read_line(&mut source, &mut text, 65536)? {
             row += 1;
             let mut parts = text.trim_end_matches(['\r', '\n']).split('\t');
-            let [
-                sample,
-                library,
-                cell,
-                feature,
-                molecules,
-                observed,
-                retained,
-            ] = std::array::from_fn(|_| parts.next().unwrap_or(""));
-            let key = [sample, library, cell, feature];
-            if key
-                .iter()
-                .any(|v| v.is_empty() || v.chars().any(char::is_control))
-                || parts.next().is_some()
-            {
-                return Err(format!("line {row}: expected a nonempty sample, library, cell, feature, and three count fields").into());
-            }
-            if key <= prior.each_ref().map(String::as_str) {
-                return Err(
-                    format!("line {row}: matrix contexts must be sorted and unique").into(),
-                );
-            }
-            let parse = |text: &str| -> Result<u64> {
-                text.parse()
-                    .map_err(|error| format!("line {row}: invalid integer count: {error}").into())
+            let key = std::array::from_fn(|_| parts.next().unwrap_or(""));
+            let mut count = || -> Result<u64> {
+                Ok(parts
+                    .next()
+                    .ok_or_else(|| format!("line {row}: missing count"))?
+                    .parse()
+                    .map_err(|e| format!("line {row}: invalid integer count: {e}"))?)
             };
-            let molecules = parse(molecules)?;
-            if molecules > parse(retained)? || parse(retained)? > parse(observed)? {
-                return Err(format!(
-                    "line {row}: expected molecules <= retained reads <= observed reads"
-                )
-                .into());
+            let (molecules, observed, retained) = (count()?, count()?, count()?);
+            if parts.next().is_some() || molecules > retained || retained > observed {
+                return Err(format!("line {row}: expected molecules <= retained reads <= observed reads and seven fields").into());
             }
-            if key[..3] != prior[..3] {
-                cells = cells.checked_add(1).ok_or("matrix cell count overflow")?;
-                writeln!(
-                    cell_file,
-                    "{}:{}:{}",
-                    escape(sample),
-                    escape(library),
-                    escape(cell)
-                )?;
-            }
-            for (field, value) in prior.iter_mut().zip(key) {
-                field.clear();
-                field.push_str(value);
-            }
-            let next_id = feature_ids.len() + 1;
-            let feature_id = if let Some(&id) = feature_ids.get(feature) {
-                id
-            } else {
-                if next_id > self.max_features {
-                    return Err(
-                        format!("matrix exceeded --max-features {}", self.max_features).into(),
-                    );
-                }
-                feature_ids.insert(feature.to_owned(), next_id);
-                writeln!(feature_file, "{feature}\t{feature}\t{}", self.feature_type)?;
-                next_id
-            };
-            if molecules != 0 {
-                nonzeros = nonzeros
-                    .checked_add(1)
-                    .ok_or("matrix entry count overflow")?;
-                writeln!(spool, "{feature_id} {cells} {molecules}")?;
-            }
+            writer
+                .push(key, molecules)
+                .map_err(|e| format!("line {row}: {e}"))?;
         }
-        feature_file.flush()?;
-        cell_file.flush()?;
-        drop(feature_file);
-        drop(cell_file);
-        let mut matrix = create(staging.path(), "matrix.mtx")?;
-        writeln!(matrix, "%%MatrixMarket matrix coordinate integer general")?;
-        writeln!(matrix, "{} {cells} {nonzeros}", feature_ids.len())?;
-        let mut body = spool.into_inner()?;
-        body.rewind()?;
-        io::copy(&mut body, &mut matrix)?;
-        matrix.flush()?;
-        drop(matrix);
-        drop(body);
-        fs::rename(staging.path(), self.output_dir)?;
-        Ok(())
+        writer.finish()
     }
 }
 
-fn create(root: &Path, name: &str) -> io::Result<BufWriter<File>> {
-    Ok(BufWriter::new(File::create(root.join(name))?))
+enum Output {
+    Plain(BufWriter<File>),
+    Gzip(Box<GzEncoder<BufWriter<File>>>),
 }
 
+impl Output {
+    fn create(root: &Path, name: &str, gzip: bool) -> io::Result<Self> {
+        let path = root.join(if gzip {
+            format!("{name}.gz")
+        } else {
+            name.to_owned()
+        });
+        let file = BufWriter::new(File::create(path)?);
+        Ok(if gzip {
+            Self::Gzip(Box::new(GzEncoder::new(file, Compression::fast())))
+        } else {
+            Self::Plain(file)
+        })
+    }
+    fn writer(&mut self) -> &mut dyn Write {
+        match self {
+            Self::Plain(w) => w,
+            Self::Gzip(w) => w,
+        }
+    }
+    fn finish(self) -> io::Result<()> {
+        match self {
+            Self::Plain(mut w) => w.flush(),
+            Self::Gzip(w) => w.finish()?.flush(),
+        }
+    }
+}
+
+pub(super) struct MexWriter {
+    destination: PathBuf,
+    options: MexOptions,
+    feature_ids: HashMap<String, usize>,
+    prior: [String; 4],
+    cells: u64,
+    nonzeros: u64,
+    features: Output,
+    barcodes: Output,
+    metadata: Output,
+    spool: BufWriter<File>,
+    staging: TempDir,
+}
+
+fn valid(value: &str) -> bool {
+    !value.is_empty() && value.trim() == value && !value.chars().any(char::is_control)
+}
+
+impl MexWriter {
+    pub fn new(destination: PathBuf, options: MexOptions) -> Result<Self> {
+        if destination.exists() {
+            return Err("matrix output directory must not already exist".into());
+        }
+        if options.feature_map.is_none() && !options.feature_type.as_deref().is_some_and(valid) {
+            return Err("provide --feature-map or a nonempty TSV-safe --feature-type".into());
+        }
+        let parent = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let staging = tempfile::tempdir_in(parent)?;
+        let create = |name| Output::create(staging.path(), name, options.gzip);
+        let mut metadata = create("cell_metadata.tsv")?;
+        writeln!(metadata.writer(), "barcode\tsample\tlibrary\tcell")?;
+        let mut writer = Self {
+            destination,
+            feature_ids: HashMap::new(),
+            prior: Default::default(),
+            cells: 0,
+            nonzeros: 0,
+            features: create("features.tsv")?,
+            barcodes: create("barcodes.tsv")?,
+            metadata,
+            spool: BufWriter::new(tempfile::tempfile_in(staging.path())?),
+            options,
+            staging,
+        };
+        if let Some(path) = &writer.options.feature_map {
+            if path == Path::new("-") {
+                return Err("--feature-map requires a file".into());
+            }
+            let mut source = input(path)?;
+            let mut line = String::new();
+            while read_line(&mut source, &mut line, 65536)? {
+                let mut fields = line.trim_end_matches(['\r', '\n']).split('\t');
+                let [id, name, kind] = std::array::from_fn(|_| fields.next().unwrap_or(""));
+                if fields.next().is_some() || ![id, name, kind].into_iter().all(valid) {
+                    return Err("expected three nonempty columns per feature map row".into());
+                }
+                writer.add_feature(id, name, kind)?;
+            }
+            if writer.feature_ids.is_empty() {
+                return Err("empty feature map".into());
+            }
+        }
+        Ok(writer)
+    }
+    fn add_feature(&mut self, id: &str, name: &str, kind: &str) -> Result<usize> {
+        let number = self.feature_ids.len() + 1;
+        if number > self.options.max_features {
+            return Err(format!(
+                "matrix exceeded --max-features {}",
+                self.options.max_features
+            )
+            .into());
+        }
+        if self.feature_ids.insert(id.into(), number).is_some() {
+            return Err(format!("duplicate feature ID {id}").into());
+        }
+        writeln!(self.features.writer(), "{id}\t{name}\t{kind}")?;
+        Ok(number)
+    }
+    pub fn push(&mut self, key: [&str; 4], molecules: u64) -> Result<()> {
+        if !key.into_iter().all(valid) {
+            return Err("expected nonempty TSV-safe sample, library, cell and feature".into());
+        }
+        if key <= self.prior.each_ref().map(String::as_str) {
+            return Err("matrix contexts must be sorted and unique".into());
+        }
+        let [sample, library, cell, feature] = key;
+        let id = match self.feature_ids.get(feature) {
+            Some(&id) => id,
+            None => {
+                let kind = self
+                    .options
+                    .feature_type
+                    .clone()
+                    .ok_or_else(|| format!("feature {feature} missing from map"))?;
+                self.add_feature(feature, feature, &kind)?
+            }
+        };
+        if key[..3] != self.prior[..3] {
+            self.cells = self
+                .cells
+                .checked_add(1)
+                .ok_or("matrix cell count overflow")?;
+            let barcode = format!("{}:{}:{}", escape(sample), escape(library), escape(cell));
+            writeln!(self.barcodes.writer(), "{barcode}")?;
+            writeln!(
+                self.metadata.writer(),
+                "{barcode}\t{sample}\t{library}\t{cell}"
+            )?;
+        }
+        for (field, value) in self.prior.iter_mut().zip(key) {
+            field.clear();
+            field.push_str(value);
+        }
+        if molecules != 0 {
+            self.nonzeros = self
+                .nonzeros
+                .checked_add(1)
+                .ok_or("matrix entry count overflow")?;
+            writeln!(self.spool, "{id} {} {molecules}", self.cells)?;
+        }
+        Ok(())
+    }
+    pub fn finish(self) -> Result<()> {
+        self.features.finish()?;
+        self.barcodes.finish()?;
+        self.metadata.finish()?;
+        let mut matrix = Output::create(self.staging.path(), "matrix.mtx", self.options.gzip)?;
+        writeln!(
+            matrix.writer(),
+            "%%MatrixMarket matrix coordinate integer general"
+        )?;
+        writeln!(
+            matrix.writer(),
+            "{} {} {}",
+            self.feature_ids.len(),
+            self.cells,
+            self.nonzeros
+        )?;
+        let mut body = self.spool.into_inner()?;
+        body.rewind()?;
+        io::copy(&mut body, matrix.writer())?;
+        matrix.finish()?;
+        drop(body);
+        fs::rename(self.staging.path(), self.destination)?;
+        Ok(())
+    }
+}
 // Escape the separator and non-identifier bytes, producing reversible ASCII IDs.
 fn escape(value: &str) -> String {
     use std::fmt::Write;

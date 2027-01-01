@@ -107,11 +107,16 @@ rejects missing or semicolon/comma-delimited assignments by default.
 `--ambiguous skip` excludes such records. A bulk cell field is empty.
 Namespace values missing from alignment metadata are printed as `*`.
 
-`matrix` consumes single-cell counts with nonempty cells and emits plain
-`matrix.mtx`, `features.tsv`, and `barcodes.tsv`. Entries are exact
+`matrix` consumes single-cell counts with nonempty cells and emits
+`matrix.mtx`, `features.tsv`, `barcodes.tsv`, and `cell_metadata.tsv`. Use
+`--gzip` for gzip output (.gz on each file). Cell metadata maps the exported
+barcode to the original sample, library and cell in matrix column order. Entries are exact
 unsigned counts serialized as decimal Matrix Market integers. Barcodes
 use the percent-encoded sample, library, and cell components separated by
-colons. The modality is explicit. Features use first-observation order.
+colons. With `--feature-type`, feature IDs also serve as names in first-observation
+order. Alternatively pass `--feature-map FILE`, a headerless three-column
+TSV of ID, name and type in desired row order, including zero rows.
+Every observed ID must occur exactly once in the map.
 The nonzero stream is spooled to disk and only the feature dictionary is
 retained. H5AD, HDF5, splicing layers, and multi-gene resolution remain open.
 

@@ -439,6 +439,7 @@ name = "kira-umi"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "flate2",
  "kira-bam",
  "kira-fastq",
  "noodles-sam",
