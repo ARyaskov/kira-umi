@@ -3,6 +3,7 @@ mod alignment_counts;
 mod barcodes;
 mod consensus;
 mod io;
+mod mapping;
 mod matrix;
 mod tables;
 mod tags;

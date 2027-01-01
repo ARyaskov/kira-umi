@@ -480,3 +480,212 @@ fn strict_namespace_requires_all_three_metadata_fields() {
         }
     }
 }
+
+const MAPPING_INPUT: &str = concat!(
+    "@SQ\tSN:chr1\tLN:100\n",
+    "unique\t0\tchr1\t10\t255\t1M\t*\t0\t0\tA\tI\tRX:Z:AAA\tGX:Z:a\tNH:i:1\tHI:i:1\n",
+    "multiple\t0\tchr1\t10\t255\t1M\t*\t0\t0\tA\tI\tRX:Z:AAA\tGX:Z:b\tNH:i:2\tHI:i:1\tmm:i:1\n",
+    "multiple\t256\tchr1\t30\t0\t1M\t*\t0\t0\tA\tI\tGX:Z:b\tNH:i:2\tHI:i:2\n",
+    "rescued\t0\tchr1\t10\t255\t1M\t*\t0\t0\tA\tI\tRX:Z:AAA\tGX:Z:c\tNH:i:1\tHI:i:1\tmm:i:1\n",
+    "unknown\t0\tchr1\t10\t60\t1M\t*\t0\t0\tA\tI\tRX:Z:AAA\tGX:Z:d\n",
+    "boundary\t0\tchr1\t10\t20\t1M\t*\t0\t0\tA\tI\tRX:Z:AAA\tGX:Z:e\tNH:i:1\tHI:i:0\n",
+    "low\t0\tchr1\t10\t19\t1M\t*\t0\t0\tA\tI\tRX:Z:AAA\tGX:Z:f\tNH:i:1\tHI:i:1\n",
+);
+
+#[test]
+fn mapping_profiles_select_named_features_and_keep_default_behavior() {
+    for (extra, expected) in [
+        (&[][..], "abcdef"),
+        (&["--mapping-quality", "20"], "de"),
+        (
+            &["--mapping-quality", "20", "--mapping-profile", "star"],
+            "acde",
+        ),
+        (
+            &["--mapping-quality", "20", "--mapping-profile", "cellranger"],
+            "abcde",
+        ),
+        (
+            &[
+                "--mapping-profile",
+                "cellranger",
+                "--multimappers",
+                "exclude",
+            ],
+            "adef",
+        ),
+        (
+            &["--multimappers", "exclude", "--missing-nh", "exclude"],
+            "acef",
+        ),
+        (&["--hit-index", "0"], "e"),
+        (&["--hit-index", "1"], "abcf"),
+        (&["--hit-index", "2"], ""),
+    ] {
+        let mut args = vec!["count"];
+        args.extend_from_slice(extra);
+        let counts = successful(call(&args, MAPPING_INPUT));
+        let features: String = counts
+            .lines()
+            .skip(1)
+            .map(|line| {
+                assert!(line.ends_with("\t1\t1\t1"));
+                line.split('\t').nth(3).unwrap()
+            })
+            .collect();
+        assert_eq!(features, expected, "{args:?}");
+    }
+}
+
+#[test]
+fn shared_mapping_filters_apply_once_in_memory_and_on_disk() {
+    let temp = tempfile::tempdir().unwrap();
+    let out = temp.path().join("filtered.sam");
+    let filters = [
+        "--mapping-profile",
+        "star",
+        "--mapping-quality",
+        "20",
+        "--multimappers",
+        "exclude",
+        "--missing-nh",
+        "exclude",
+        "--hit-index",
+        "1",
+        "--filter-stats",
+    ];
+    let expected = "alternate=1 unmapped=0 qc_fail=0 low_mapq=1 unknown_mapq=0 multimapper=1 missing_nh=1 hit_index=1 mate_filtered=0 ambiguous_feature=0";
+    for command in ["count", "group", "markdup", "dedup"] {
+        for disk in [false, true] {
+            if disk && command == "count" {
+                continue;
+            }
+            let mut args = vec![command];
+            args.extend(filters);
+            if disk {
+                args.extend(["--partitions", "3"]);
+            }
+            if command != "count" {
+                args.extend(["--stdout", path(&out)]);
+            }
+            let result = call(&args, MAPPING_INPUT);
+            let stats = String::from_utf8_lossy(&result.stderr);
+            assert!(stats.contains(expected), "{args:?} {stats}");
+            let counts = successful(result);
+            if command == "count" {
+                assert_eq!(
+                    counts.lines().skip(1).collect::<Vec<_>>(),
+                    ["*\t*\t\ta\t1\t1\t1", "*\t*\t\tc\t1\t1\t1"]
+                );
+                continue;
+            }
+            let text = fs::read_to_string(&out).unwrap();
+            let rows: Vec<_> = text.lines().filter(|s| !s.starts_with('@')).collect();
+            let processed: Vec<_> = rows
+                .iter()
+                .filter(|s| s.contains("\tMI:Z:"))
+                .map(|s| s.split('\t').next().unwrap())
+                .collect();
+            if command == "dedup" {
+                assert_eq!(processed, ["unique"]);
+                assert_eq!(rows.len(), 6);
+            } else {
+                assert_eq!(processed, ["unique", "rescued"]);
+                assert_eq!(rows.len(), 7);
+                if command == "markdup" {
+                    assert!(rows[3].starts_with("rescued\t1024\t"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn paired_mapping_failures_exclude_the_whole_template() {
+    let input = concat!(
+        "@SQ\tSN:chr1\tLN:100\n",
+        "pair\t99\tchr1\t10\t255\t1M\t=\t20\t11\tA\tI\tNH:i:1\tRX:Z:AAA\n",
+        "pair\t147\tchr1\t20\t60\t1M\t=\t10\t-11\tA\tI\tNH:i:2\tRX:Z:AAA\n",
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let out = temp.path().join("pairs.sam");
+    for extra in [&[][..], &["--partitions", "2"]] {
+        let mut args = vec![
+            "group",
+            "--paired",
+            "--mapping-profile",
+            "star",
+            "--mapping-quality",
+            "20",
+            "--multimappers",
+            "exclude",
+            "--filter-stats",
+            "--stdout",
+            path(&out),
+        ];
+        args.extend_from_slice(extra);
+        let result = call(&args, input);
+        let stats = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stats.contains("multimapper=1") && stats.contains("mate_filtered=1"),
+            "{stats}"
+        );
+        successful(result);
+        let text = fs::read_to_string(&out).unwrap();
+        assert_eq!(text.lines().filter(|s| !s.starts_with('@')).count(), 2);
+        assert!(!text.contains("\tMI:Z:"));
+    }
+}
+
+#[test]
+fn mapping_errors_are_explicit_and_do_not_replace_output() {
+    let temp = tempfile::tempdir().unwrap();
+    let out = temp.path().join("previous.sam");
+    fs::write(&out, "previous").unwrap();
+    for (option, value, tag, expected) in [
+        ("--multimappers", "error", "NH:i:2", "multimapping"),
+        ("--missing-nh", "error", "HI:i:1", "missing NH"),
+        ("--multimappers", "exclude", "NH:i:0", "NH"),
+        ("--hit-index", "1", "HI:Z:foo", "HI"),
+    ] {
+        let input = format!(
+            "@SQ\tSN:chr1\tLN:100\na\t0\tchr1\t10\t60\t1M\t*\t0\t0\tA\tI\tRX:Z:AAA\tGX:Z:g\t{tag}\n"
+        );
+        for command in ["count", "group"] {
+            let result = call(&[command, option, value, "--stdout", path(&out)], &input);
+            assert!(!result.status.success());
+            let message = String::from_utf8_lossy(&result.stderr);
+            assert!(message.contains(expected), "{message}");
+            assert_eq!(fs::read_to_string(&out).unwrap(), "previous");
+        }
+    }
+}
+
+#[test]
+fn count_reports_one_exclusion_per_record_before_feature_assignment() {
+    let input = concat!(
+        "@SQ\tSN:chr1\tLN:100\n",
+        "unmapped\t4\t*\t0\t0\t*\t*\t0\t0\tA\tI\n",
+        "failed\t512\tchr1\t10\t0\t1M\t*\t0\t0\tA\tI\n",
+        "missing\t0\tchr1\t10\t255\t1M\t*\t0\t0\tA\tI\n",
+        "ambiguous\t0\tchr1\t10\t60\t1M\t*\t0\t0\tA\tI\tGX:Z:a;b\n",
+    );
+    let result = call(
+        &[
+            "count",
+            "--mapping-quality",
+            "20",
+            "--ambiguous",
+            "skip",
+            "--filter-stats",
+        ],
+        input,
+    );
+    let stats = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stats.contains("unmapped=1 qc_fail=1 low_mapq=0 unknown_mapq=1"),
+        "{stats}"
+    );
+    assert!(stats.contains("ambiguous_feature=1"), "{stats}");
+    assert_eq!(successful(result).lines().count(), 1);
+}

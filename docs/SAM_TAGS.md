@@ -62,3 +62,49 @@ when preparing `count-tab` input for comparison.
 Without RG, records share the unnamed namespace. Missing sample and
 library keys appear as `*` in counts. Unknown RG IDs are errors.
 Use `--strict-namespace` to reject eligible templates missing RG, SM or LB.
+
+## Mapping filters
+
+`group`, `markdup`, `dedup` and `count` share these options. The defaults
+keep the original primary alignment policy. A threshold of zero disables
+MAPQ filtering. With `--mapping-quality N` above zero, numeric MAPQ must be
+at least N. Choose the producer explicitly for MAPQ 255.
+
+| `--mapping-profile` | Handling of 255 at a positive threshold |
+| --- | --- |
+| `sam` (default) | Unavailable, excluded |
+| `star` | Pass for STAR's default unique sentinel unless NH is greater than one |
+| `cellranger` | Pass for Cell Ranger GEX, including reads reassigned to a unique gene |
+
+These profiles only interpret mapping evidence. They do not implement
+Cell Ranger molecule counting or barcode correction. Check the producer's
+[STAR parameters](https://github.com/alexdobin/STAR/blob/master/source/parametersDefault)
+or [Cell Ranger BAM tags](https://www.10xgenomics.com/support/software/cell-ranger/latest/analysis/outputs/cr-outputs-bam)
+before selecting a profile.
+
+- `--multimappers include|exclude|error` handles NH greater than one. In
+  the Cell Ranger profile, `mm:i:1` also indicates genomic multimapping.
+- `--missing-nh include|exclude|error` controls records lacking NH. Both
+  policies default to `include`. To require a known unique placement use
+  `--multimappers exclude --missing-nh exclude`.
+- `--hit-index N` requires an exact HI match on a primary alignment.
+  Missing HI fails this filter. Zero is supported. HI alone does not
+  establish uniqueness or promote a secondary alignment to primary.
+- `--filter-stats` writes exclusion counts to stderr after successful
+  output. Each record contributes at most once, in order of precedence:
+  alternate, unmapped, QC failure, missing NH, multimapping, MAPQ, HI,
+  then mate exclusion or skipped feature assignment. Malformed tags
+  required by a filter are errors.
+
+Counts describe records excluded from independent molecular evidence.
+For a pair, both mates must pass. A passing mate whose partner fails
+contributes to `mate_filtered`. Alignment commands retain ineligible
+templates without MI. Alternate records may inherit a primary decision.
+`count` skips filtered records before checking gene and UMI tags.
+
+For example, to count only explicitly unique STAR alignments:
+
+```sh
+kira-umi count --stdin assigned.bam --mapping-profile star --mapping-quality 20 \
+  --multimappers exclude --missing-nh exclude --filter-stats
+```

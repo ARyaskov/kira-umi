@@ -15,9 +15,10 @@ use std::{
 };
 
 use super::{
-    AlignmentPolicy, BamReader, BamWriter, Context, Decision, FivePrimeEnd, GroupingOptions,
-    Hardware, Namespace, Operation, OutputFormat, PackedUmi, Record, Result, Template,
-    collect_groups, is_alternate, propagate_alternates, read_key, visit_groups, write_record,
+    AlignmentPolicy, BamReader, BamWriter, Context, Decision, FilterStats, FivePrimeEnd,
+    GroupingOptions, Hardware, Namespace, Operation, OutputFormat, PackedUmi, Record, Result,
+    Template, collect_groups, is_alternate, propagate_alternates, read_key, visit_groups,
+    write_record,
 };
 
 pub(super) struct Options {
@@ -38,6 +39,7 @@ pub(super) fn process(
     directory: &tempfile::TempDir,
     options: Options,
     pool: Option<&rayon::ThreadPool>,
+    stats: &mut FilterStats,
 ) -> Result<Processed> {
     let root = directory.path();
     let mut names = (0..options.partitions)
@@ -90,7 +92,7 @@ pub(super) fn process(
         .collect::<Vec<_>>();
     for name in names.iter().filter(|part| part.count > 0) {
         let (records, ordinals) = name.load()?;
-        let groups = collect_groups(reader.header(), &records, options.policy)?;
+        let groups = collect_groups(reader.header(), &records, options.policy, stats)?;
         for (context, members) in groups {
             let partition = context_bucket(&context, options.partitions);
             let part = &mut contexts[partition];

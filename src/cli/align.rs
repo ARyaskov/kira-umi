@@ -22,7 +22,12 @@ use noodles_sam::{
     },
 };
 
-use super::{Result, io::Destination, tables::GroupingArgs};
+use super::{
+    Result,
+    io::Destination,
+    mapping::{FilterStats, MappingArgs},
+    tables::GroupingArgs,
+};
 
 use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
 
@@ -50,8 +55,8 @@ pub struct Align {
     cell_tag: Tag,
     #[arg(long, default_value = "RX", value_parser = parse_tag)]
     umi_tag: Tag,
-    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=254))]
-    mapping_quality: u8,
+    #[command(flatten)]
+    mapping: MappingArgs,
     /// Limit alignment records or molecular templates held in one partition.
     #[arg(long, default_value_t = 250_000)]
     max_records: usize,
@@ -90,7 +95,7 @@ struct Template {
 #[derive(Clone, Copy)]
 struct AlignmentPolicy {
     paired: bool,
-    min_mapq: u8,
+    mapping: MappingArgs,
     strict_namespace: bool,
     cell_tag: Option<Tag>,
     umi_tag: Tag,
@@ -112,7 +117,7 @@ impl Align {
         }
         let policy = AlignmentPolicy {
             paired: self.paired,
-            min_mapq: self.mapping_quality,
+            mapping: self.mapping,
             strict_namespace: self.strict_namespace,
             cell_tag: self.per_cell.then_some(self.cell_tag),
             umi_tag: self.umi_tag,
@@ -133,7 +138,8 @@ impl Align {
             None
         };
         let mut header = reader.header().clone();
-        add_program(&mut header, options, self.partitions)?;
+        add_program(&mut header, options, self.partitions, self.mapping)?;
+        let mut stats = FilterStats::default();
         if let Some(partitions) = self.partitions {
             let workspace = match self.temp_dir {
                 Some(parent) => tempfile::TempDir::with_prefix_in("kira-umi-", parent),
@@ -150,6 +156,7 @@ impl Align {
                     grouping: options,
                 },
                 pool.as_ref(),
+                &mut stats,
             )?;
             write_output(self.stdout, header, reference, |writer| {
                 processed.write_to(writer, operation)
@@ -169,7 +176,7 @@ impl Align {
                 }
                 records.push(std::mem::take(&mut record));
             }
-            let groups = collect_groups(&header, &records, policy)?;
+            let groups = collect_groups(&header, &records, policy, &mut stats)?;
             let mut decisions = vec![Decision::Unchanged; records.len()];
             let mut family_offset = 0;
             visit_groups(
@@ -200,6 +207,7 @@ impl Align {
                 Ok(())
             })?;
         }
+        stats.report(self.mapping);
         Ok(())
     }
 }
@@ -219,11 +227,13 @@ fn collect_groups(
     header: &Header,
     records: &[Record],
     policy: AlignmentPolicy,
+    stats: &mut FilterStats,
 ) -> Result<BTreeMap<Context, Vec<Template>>> {
     let mut groups = BTreeMap::<Context, Vec<Template>>::new();
     let mut pairs = HashMap::new();
     for (ordinal, record) in records.iter().enumerate() {
         if is_alternate(record) {
+            stats.alternate += 1;
             continue;
         }
         let flags = record.flags();
@@ -256,7 +266,7 @@ fn collect_groups(
                 )
                 .into());
             }
-        } else if usable(record, policy.min_mapq) {
+        } else if policy.mapping.accepts_primary(record, stats)? {
             let (key, template) = make_template(header, records, [ordinal; 2], policy)?;
             groups.entry(key).or_default().push(template);
         }
@@ -268,7 +278,10 @@ fn collect_groups(
         };
         let one = &records[first];
         let two = &records[second];
-        if !usable(one, policy.min_mapq) || !usable(two, policy.min_mapq) {
+        let first_passes = policy.mapping.accepts_primary(one, stats)?;
+        let second_passes = policy.mapping.accepts_primary(two, stats)?;
+        if !first_passes || !second_passes {
+            stats.mate_filtered += u64::from(first_passes != second_passes);
             continue;
         }
         if !mate_matches(one, two) || !mate_matches(two, one) {
@@ -394,6 +407,7 @@ fn add_program(
     header: &mut Header,
     options: GroupingOptions,
     partitions: Option<u32>,
+    mapping: MappingArgs,
 ) -> Result<()> {
     let mut program = noodles_sam::header::record::value::Map::<
         noodles_sam::header::record::value::map::Program,
@@ -409,6 +423,7 @@ fn add_program(
             ", {partitions} disk partitions, representative ordinal MI"
         ));
     }
+    description.push_str(&format!(", {mapping}"));
     fields.insert(tag::DESCRIPTION, description.into());
     header.programs_mut().add("kira-umi", program)?;
     Ok(())
@@ -464,16 +479,6 @@ pub fn parse_tag(value: &str) -> std::result::Result<Tag, String> {
         [a, b] if a.is_ascii_alphabetic() && b.is_ascii_alphanumeric() => Ok(Tag::new(*a, *b)),
         _ => Err("expected a two-character SAM tag".into()),
     }
-}
-
-fn usable(record: &Record, min_mapq: u8) -> bool {
-    let flags = record.flags();
-    !flags.is_unmapped()
-        && !flags.is_qc_fail()
-        && (min_mapq == 0
-            || record
-                .mapping_quality()
-                .is_some_and(|mapq| u8::from(mapq) >= min_mapq))
 }
 
 fn mate_matches(record: &Record, mate: &Record) -> bool {

@@ -17,6 +17,7 @@ use super::{
     Result,
     align::parse_tag,
     io::Destination,
+    mapping::{FilterStats, MappingArgs},
     tables::{COUNT_HEADER, GroupingArgs, emit},
 };
 
@@ -36,6 +37,8 @@ pub struct Count {
     reference: Option<PathBuf>,
     #[command(flatten)]
     grouping: GroupingArgs,
+    #[command(flatten)]
+    mapping: MappingArgs,
     #[arg(long)]
     per_cell: bool,
     /// Require RG, sample (SM) and library (LB) for each eligible template.
@@ -74,17 +77,18 @@ impl Count {
         let mut entries = 0usize;
         let mut record = Record::default();
         let mut ordinal = 0u64;
+        let mut stats = FilterStats::default();
         while reader
             .read_record_buf(&mut record)
             .map_err(io::Error::other)?
         {
             ordinal += 1;
             let flags = record.flags();
-            if flags.is_unmapped()
-                || flags.is_secondary()
-                || flags.is_supplementary()
-                || flags.is_qc_fail()
-            {
+            if flags.is_secondary() || flags.is_supplementary() {
+                stats.alternate += 1;
+                continue;
+            }
+            if !self.mapping.accepts_primary(&record, &mut stats)? {
                 continue;
             }
             if flags.is_segmented() {
@@ -92,7 +96,10 @@ impl Count {
             }
             let feature = match string_tag(&record, self.gene_tag)? {
                 Some(value) if !value.iter().any(|byte| matches!(byte, b';' | b',')) => value,
-                _ if matches!(self.ambiguous, Ambiguous::Skip) => continue,
+                _ if matches!(self.ambiguous, Ambiguous::Skip) => {
+                    stats.ambiguous_feature += 1;
+                    continue;
+                }
                 _ => return Err(format!("record {ordinal}: missing or ambiguous feature tag; use --ambiguous skip to exclude it").into()),
             };
             let rg = string_tag(&record, Tag::READ_GROUP)?;
@@ -139,7 +146,9 @@ impl Count {
                 emit(writer, &context, &counter, hardware, options)?;
             }
             Ok(())
-        })
+        })?;
+        stats.report(self.mapping);
+        Ok(())
     }
 }
 
