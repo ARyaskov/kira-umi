@@ -1,6 +1,6 @@
 mod cell;
+mod spill;
 use std::{
-    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
 };
@@ -10,8 +10,8 @@ use kira_bam::{BamReader, io::Record};
 use kira_umi::{
     Hardware, PackedUmi,
     alignment::{namespace_with_policy, required_tag, string_tag},
-    counting::{FeatureContext, MoleculeCounter},
-    grouping::{GroupingMethod, GroupingOptions},
+    counting::{FeatureContext, MolecularCounts},
+    grouping::{GroupingMethod, GroupingOptions, GroupingScratch},
 };
 use noodles_sam::alignment::record::data::field::Tag;
 
@@ -20,7 +20,8 @@ use super::{
     align::parse_tag,
     io::Destination,
     mapping::{FilterStats, MappingArgs},
-    tables::{COUNT_HEADER, emit, write_counts},
+    matrix::{MexOptions, MexWriter},
+    tables::{COUNT_HEADER, write_counts},
 };
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -75,6 +76,19 @@ pub struct Count {
     /// Reject or skip missing or multiply assigned features.
     #[arg(long, value_enum, default_value = "reject")]
     ambiguous: Ambiguous,
+    /// Target bytes per sorted batch. Enable disk spill at this or either entry limit.
+    #[arg(long)]
+    memory_budget: Option<usize>,
+    #[arg(long, requires = "memory_budget")]
+    temp_dir: Option<PathBuf>,
+    /// Parallel independent counting jobs. Output remains sorted.
+    #[arg(long, default_value_t = 1)]
+    threads: usize,
+    /// Write feature-by-cell MEX instead of a TSV.
+    #[arg(long, conflicts_with = "stdout")]
+    matrix_dir: Option<PathBuf>,
+    #[command(flatten)]
+    mex: MexOptions,
     /// Distinct sample/library/cell/feature contexts held in memory.
     #[arg(long, default_value_t = 1_000_000)]
     max_contexts: usize,
@@ -121,8 +135,13 @@ impl Count {
             BamReader::open_with_reference(&self.stdin, reference).map_err(io::Error::other)?
         };
         let header = reader.header().clone();
-        let mut contexts = BTreeMap::<FeatureContext, MoleculeCounter>::new();
-        let mut entries = 0usize;
+        let mut store = spill::Store::new(&self)?;
+        if self.matrix_dir.is_some() && !gex && !self.per_cell {
+            return Err("--matrix-dir requires per-cell counting".into());
+        }
+        if self.matrix_dir.is_none() && self.mex.customized() {
+            return Err("MEX options require --matrix-dir".into());
+        }
         let mut record = Record::default();
         let mut ordinal = 0u64;
         let mut stats = FilterStats::default();
@@ -171,45 +190,31 @@ impl Count {
                 feature,
             };
             let umi = read_umi(&record, tag, gex)?;
-            let at_context_cap = contexts.len() >= self.max_contexts;
-            let counter = match contexts.entry(context) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(_) if at_context_cap => {
-                    return Err(
-                        format!("count reached --max-contexts {}", self.max_contexts).into(),
-                    );
-                }
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(MoleculeCounter::new(self.max_group_umis))
-                }
-            };
-            if !counter.contains(umi) {
-                if entries >= self.max_entries {
-                    return Err(format!("count reached --max-entries {}", self.max_entries).into());
-                }
-                entries += 1;
-            }
-            counter.observe(umi, 1)?;
+            store.observe(context, umi)?;
         }
-
-        Destination::with_text(self.stdout, |writer| {
-            writeln!(writer, "{COUNT_HEADER}")?;
-            let mut iter = contexts.into_iter().peekable();
-            while let Some((context, counter)) = iter.next() {
-                if !gex {
-                    emit(writer, &context, &counter, hardware, options)?;
-                    continue;
-                }
-                let mut batch = vec![(context, counter)];
-                while let Some(entry) = iter.next_if(|(key, _)| cell::same_cell(key, &batch[0].0)) {
-                    batch.push(entry);
-                }
-                for (context, counts) in cell::resolve(hardware, batch, tag != UB)? {
-                    write_counts(writer, &context, counts)?;
-                }
-            }
-            Ok(())
-        })?;
+        let plan = Plan {
+            hardware,
+            options,
+            gex,
+            raw: tag != UB,
+            limit: self.memory_budget.unwrap_or(usize::MAX),
+            threads: self.threads,
+        };
+        if let Some(dir) = self.matrix_dir {
+            let mut mex = MexWriter::new(dir, self.mex)?;
+            plan.execute(store, |key, counts| {
+                mex.push(
+                    [&key.sample, &key.library, &key.cell, &key.feature],
+                    counts.molecules,
+                )
+            })?;
+            mex.finish()?;
+        } else {
+            Destination::with_text(self.stdout, |writer| {
+                writeln!(writer, "{COUNT_HEADER}")?;
+                plan.execute(store, |key, counts| write_counts(writer, key, counts))
+            })?;
+        }
         stats.report(self.mapping);
         Ok(())
     }
@@ -257,4 +262,100 @@ fn read_umi(record: &Record, tag: Tag, gex: bool) -> Result<PackedUmi> {
         }
     }
     Ok(PackedUmi::encode(bases)?)
+}
+
+struct Plan {
+    hardware: Hardware,
+    options: GroupingOptions,
+    gex: bool,
+    raw: bool,
+    limit: usize,
+    threads: usize,
+}
+impl Plan {
+    fn execute(
+        self,
+        store: spill::Store,
+        mut emit: impl FnMut(&FeatureContext, MolecularCounts) -> Result<()>,
+    ) -> Result<()> {
+        use rayon::prelude::*;
+        let pool = if self.threads > 1 {
+            Some(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(self.threads)
+                    .build()?,
+            )
+        } else {
+            None
+        };
+        let mut scratch = GroupingScratch::default();
+        let solve = |scratch: &mut GroupingScratch, job: cell::Cell| -> Result<_> {
+            if self.gex {
+                return cell::resolve(self.hardware, job, self.raw);
+            }
+            job.into_iter()
+                .map(|(key, counter)| {
+                    Ok((
+                        key,
+                        counter.count_with_scratch(self.hardware, self.options, scratch)?,
+                    ))
+                })
+                .collect()
+        };
+        let mut flush = |jobs: &mut Vec<cell::Cell>| -> Result<()> {
+            if jobs.is_empty() {
+                return Ok(());
+            }
+            let batch = std::mem::take(jobs);
+            let results: Vec<_> = if let Some(pool) = &pool {
+                pool.install(|| {
+                    batch
+                        .into_par_iter()
+                        .map_init(GroupingScratch::default, solve)
+                        .collect()
+                })
+            } else {
+                batch
+                    .into_iter()
+                    .map(|job| solve(&mut scratch, job))
+                    .collect()
+            };
+            for result in results {
+                for (key, counts) in result? {
+                    emit(&key, counts)?;
+                }
+            }
+            Ok(())
+        };
+        let mut jobs = Vec::<cell::Cell>::new();
+        let (mut bytes, mut active) = (0usize, 0usize);
+        store.drain(|key, counter, size| {
+            let cost = 256
+                + key.sample.len()
+                + key.library.len()
+                + key.cell.len()
+                + key.feature.len()
+                + 96 * size;
+            let continued = self.gex
+                && jobs
+                    .last()
+                    .is_some_and(|job| cell::same_cell(&job[0].0, &key));
+            if !continued {
+                if jobs.len() >= 256 || bytes.saturating_add(cost) > self.limit.min(16 << 20) {
+                    flush(&mut jobs)?;
+                    bytes = 0;
+                }
+                active = 0;
+                jobs.push(vec![]);
+            }
+            active = active.saturating_add(cost);
+            if active > self.limit {
+                return Err("one counting unit exceeds --memory-budget".into());
+            }
+            bytes = bytes.saturating_add(cost);
+            jobs.last_mut().unwrap().push((key, counter));
+            Ok(())
+        })?;
+        flush(&mut jobs)
+    }
 }

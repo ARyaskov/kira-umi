@@ -136,6 +136,10 @@ impl MoleculeCounter {
         self.support
     }
 
+    pub fn distinct_umis(&self) -> usize {
+        self.support.len()
+    }
+
     pub fn contains(&self, umi: PackedUmi) -> bool {
         self.support.contains_key(&umi)
     }

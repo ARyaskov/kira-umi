@@ -75,6 +75,15 @@ impl Matrix {
     }
 }
 
+impl MexOptions {
+    pub(super) fn customized(&self) -> bool {
+        self.gzip
+            || self.feature_map.is_some()
+            || self.feature_type.is_some()
+            || self.max_features != 1_000_000
+    }
+}
+
 enum Output {
     Plain(BufWriter<File>),
     Gzip(Box<GzEncoder<BufWriter<File>>>),
