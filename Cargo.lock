@@ -427,9 +427,9 @@ dependencies = [
 
 [[package]]
 name = "kira-count"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fcca37d52fe165c2953ef8ebb5b8fb71da8cec44f4a9543b499709930a4d2d89"
+checksum = "bc77b4b38eafd0d2f01cdf492cd9d9ab5419ce27c6373414f0c2055ad88cdf38"
 dependencies = [
  "clap",
  "crc32fast",

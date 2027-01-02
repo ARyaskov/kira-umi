@@ -32,3 +32,16 @@ inclusive (Ensembl 93). All records have a single 91M alignment.
 At one-based position 111, eight C and eleven T observations belong to
 four and five per-cell UMI families respectively. These counts test
 molecular support without inferring the donor genotype.
+
+## Downstream CRAM compatibility
+
+`molecular.cram` contains the same 19 records as `molecular.sam`.
+SAMtools 1.25 encoded them without a reference or a program header.
+To reproduce the fixture from this directory, run
+
+```sh
+samtools view --no-PG -O cram,version=3.0,no_ref=1 -o molecular.cram molecular.sam
+```
+
+The downstream probe reads SAM with kira-bam and CRAM with kira-count
+using the hts feature. The order of auxiliary tags can differ.

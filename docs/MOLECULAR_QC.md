@@ -67,4 +67,4 @@ Pass one `--fastq-qc` per file, with the upstream labels S1 or S1_R1 and S1_R2.
 The companion must be kira-qc schema 1.0 with basic statistics enabled.
 
 The build uses the exact serde_json 1.0.157 version required by the
-[published kira-count manifest](https://docs.rs/crate/kira-count/0.2.0/source/Cargo.toml).
+[published kira-count manifest](https://docs.rs/crate/kira-count/0.2.1/source/Cargo.toml).
