@@ -20,7 +20,7 @@ edition = "2024"
 
 [dependencies]
 kira-umi = {{ path = {json.dumps(ROOT.as_posix(), ensure_ascii=False)} }}
-kira-bam = "0.6.4"
+kira-bam = "0.6.5"
 noodles-sam = "0.96.0"
 """,
             encoding="utf-8",

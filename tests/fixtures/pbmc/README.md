@@ -19,3 +19,16 @@ so their one-based five-prime ends are POS + 90.
 The GTF contains one [Ensembl 93 exon](https://ftp.ensembl.org/pub/release-93/gtf/homo_sapiens/)
 covering all six reads. The annotation test removes GX before assignment
 and uses the original STARsolo label as its expected gene.
+
+## Molecular pileup
+
+`molecular.sam` contains 19 additional observations from the same 10x
+Genomics PBMC 1k v3 dataset under CC BY 4.0. The
+[kira-bio-tools 0.12.4 fixture](https://github.com/ARyaskov/kira-bio-tools/tree/v0.12.4/tests/fixtures/molecular)
+preserves reads aligned by STAR 2.7.11b, with renamed templates and local
+coordinates on GRCh38 chromosome 21, bases 39342442 through 39342662
+inclusive (Ensembl 93). All records have a single 91M alignment.
+
+At one-based position 111, eight C and eleven T observations belong to
+four and five per-cell UMI families respectively. These counts test
+molecular support without inferring the donor genotype.

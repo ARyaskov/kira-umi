@@ -29,6 +29,16 @@ tags. Read depth from uncollapsed BAM and molecular depth have different
 units. Compare allele support by named allele at a specified position
 with the same reference and base/MAPQ filters.
 
-Run `python3 scripts/check_molecular_pileup.py PATH_TO_KIRA_UMI PATH_TO_KIRA_BIO_TOOLS_CHECKOUT`
-to verify allele counts through the receiving pileup API. The script
-keeps the external consumer in a disposable Cargo project.
+From the repository root, build the CLI and check either the published
+kira-bio-tools 0.12.4 crate or a local checkout with Python 3.11 or later.
+
+```sh
+cargo build --locked
+python3 scripts/check_molecular_pileup.py target/debug/kira-umi --published
+python3 scripts/check_molecular_pileup.py target/debug/kira-umi ../kira-bio-tools
+```
+
+The probe builds a disposable Cargo consumer. Published mode checks the
+registry source, version and archive checksum before running it. Both modes
+verify the three BAM exports and the 10x PBMC consensus at position 111
+of the chromosome 21 window (four C families and five T families).

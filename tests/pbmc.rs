@@ -135,3 +135,62 @@ fn pbmc_annotation_recovers_the_star_gene_without_gx() {
         ["*\t*\tAAAGAACGTCTGCAAT\tENSG00000205581\t2\t6\t6"]
     );
 }
+
+#[cfg(feature = "cli")]
+#[test]
+fn pbmc_molecular_bam_preserves_alleles_and_family_support() {
+    use noodles_sam::alignment::record::data::field::Tag;
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let grouped = dir.path().join("grouped.bam");
+    let families = dir.path().join("families.bam");
+    let umi = env!("CARGO_BIN_EXE_kira-umi");
+    let group = Command::new(umi)
+        .args([
+            "group",
+            "--stdin",
+            "tests/fixtures/pbmc/molecular.sam",
+            "--per-cell",
+            "--umi-tag",
+            "UR",
+            "--method",
+            "unique",
+            "--stdout",
+        ])
+        .arg(&grouped)
+        .output()
+        .unwrap();
+    assert!(group.status.success(), "{group:?}");
+    let consensus = Command::new(umi)
+        .args(["molecular-bam", "grouped", "--stdin"])
+        .arg(grouped)
+        .arg("--stdout")
+        .arg(&families)
+        .output()
+        .unwrap();
+    assert!(consensus.status.success(), "{consensus:?}");
+
+    let mut reader = kira_bam::BamReader::open(families).unwrap();
+    let mut record = kira_bam::io::Record::default();
+    let mut support = std::collections::BTreeMap::new();
+    while reader.read_record_buf(&mut record).unwrap() {
+        assert_eq!(record.reference_sequence_id(), Some(0));
+        // The fixture spans position 111 with a single ungapped 91M block.
+        let offset = 111 - record.alignment_start().unwrap().get();
+        let base = record.sequence().as_ref()[offset];
+        let templates = record
+            .data()
+            .get(&Tag::from(*b"za"))
+            .unwrap()
+            .as_int()
+            .unwrap();
+        let (molecules, reads) = support.entry(base).or_insert((0, 0));
+        *molecules += 1;
+        *reads += templates;
+    }
+    assert_eq!(
+        support,
+        std::collections::BTreeMap::from([(b'C', (4, 8)), (b'T', (5, 11))])
+    );
+}
