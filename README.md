@@ -1,7 +1,18 @@
 # kira-umi
 
-A Rust library and CLI for molecular barcode extraction, exact UMI grouping,
-deduplication, molecular counting, and aligned and tabular consensus.
+`kira-umi` is a CLI and Rust library for counting molecules in sequencing
+experiments that use unique molecular identifiers (UMIs). Extract barcodes, group
+reads from the same molecule and generate deduplicated counts or consensus
+sequences for bulk and single-cell RNA-seq.
+
+## Installation
+
+Install from [crates.io](https://crates.io/crates/kira-umi) with Rust 1.100.1 or newer and a C compiler.
+
+```sh
+cargo install kira-umi --locked
+kira-umi --help
+```
 
 ## Build
 
