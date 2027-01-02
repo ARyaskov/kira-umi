@@ -22,14 +22,14 @@ use the library core.
 
 ```toml
 [dependencies]
-kira-umi = { version = "0.1.0", default-features = false }
+kira-umi = { version = "0.1.1", default-features = false }
 ```
 
 For SAM/BAM alignment primitives, enable `bam` on the same dependency.
 
 ```toml
 [dependencies]
-kira-umi = { version = "0.1.0", default-features = false, features = ["bam"] }
+kira-umi = { version = "0.1.1", default-features = false, features = ["bam"] }
 ```
 
 The default `cli` feature includes `bam`, the command-line program and
